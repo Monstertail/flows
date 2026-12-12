@@ -2,8 +2,8 @@
 
 Braid retains reports independently of their score and gives each attempt a bounded
 view of useful evidence. The shared layer has one persistence authority: HMZ's
-`FlowContext.state`. `search.json`, context packet files and the read-only query helper
-are derived artifacts. No database service, embedding model or additional agent role
+`FlowContext.state`. The global `search.json`, each group's `search-group-N.json`,
+context packet files and the read-only query helper are derived artifacts. No database service, embedding model or additional agent role
 is required.
 
 ## What is reused
@@ -28,9 +28,53 @@ Sources: [PFC ReportBus](https://github.com/humanfia/flows/blob/012b4963011656d4
 [the 3C blog](https://www.agentsand.app/blog/collaboration-layer), and
 [Hub search/read](https://github.com/agentsand-app/hub/blob/14bc153476c725c7ba48bdfc692ae0b0d8f547ab/services/plugins/integrations/codex-agent-hub/plugins/agent-hub/skills/agent-hub/SKILL.md).
 
+## Group visibility and controller imports
+
+A task belongs to one `group_id`; the controller stamps each discovery with its
+`origin_group_id`. Workers see all reports published in their group plus exact report IDs
+imported into that group. Their context packets and `CATALOG COMMAND` use the same group view.
+The global policy receives the full catalog, group records, import sets and frontier.
+
+| Reader | Catalog | Visible reports |
+| --- | --- | --- |
+| Worker or executor in `group-1` | `search-group-1.json` | Group-1 reports plus IDs imported into group-1. |
+| Worker or executor in `group-2` | `search-group-2.json` | Group-2 reports plus IDs imported into group-2. |
+| Global Python/model policy | `search.json` | All reports, groups and tasks in the run. |
+
+`group_count=1` preserves the shared view used by existing runs. With multiple groups,
+`policy_flow=None` keeps worker proposals within their originating group. Configure a Python
+policy or `:model_policy` in `global` or `hybrid` mode for cross-group decisions.
+
+To import a discovery, the policy returns `Decision.shares`. For example, after both reports
+exist, one decision can import a report and use it in a new joint task:
+
+```json
+{
+  "shares": [{"group_id": "group-1", "sources": ["task-2:1"]}],
+  "proposals": [{
+    "kind": "synthesize",
+    "group_id": "group-1",
+    "objective": "Test a common producer-consumer layout on the complete path.",
+    "rationale": "One report finds a faster layout; the other identifies its conversion cost.",
+    "sources": ["task-1:1", "task-2:1"]
+  }],
+  "reason": "Bring the two observations into one measured experiment."
+}
+```
+
+Shares apply **before** proposal admission. The destination can then cite those imported
+sources; it does not need a rewritten report or a copied conversation. An import adds the
+named reports only: it does not expose the source group's other reports or future updates.
+A decision with `shares` and no `proposals` lets existing tasks reuse the evidence directly.
+
+Group visibility is applied before retrieval. `context_scope` then filters applicability
+inside that visible set—for example, hardware or workload. A matching scope, explicit source
+pin or high relevance score cannot reveal a report that has not been imported. Global policy
+choices use the same IDs as worker reports, so provenance survives a cross-group handoff.
+
 ## Context selection
 
-1. Pin the task's previous report and its explicit source reports. Recency never
+1. Start from the group's visible reports and pin the task's previous report and explicit sources. Recency never
    removes these identities. Their prose may be excerpted within the byte budget.
 2. Prioritize new, controller-resolved contradiction/supersession notices concerning
    those sources or discoveries previously attributed by this task.
@@ -75,8 +119,7 @@ undo completed delivery or repeat paid worker work.
 The same HMZ state write persists the discovery and acknowledgement. The readable
 catalog is regenerated after a write and on resume; it is not a second authority.
 Search/get/read operations do not acknowledge anything or mutate the catalog. A worker
-can read discoveries published after its initial packet, but such reads are distinct
-from prompt delivery and are not automatically recorded as verified adoption.
+can query newly published local reports and newly imported reports after its initial packet.
 
 A permanent context preparation failure blocks that task with a diagnostic while
 other active/queued work continues. A policy context failure records a failed decision
@@ -124,7 +167,8 @@ The helper returns references as data and does not execute or follow them.
 ## Query the catalog
 
 Each worker and policy receives the exact `CATALOG COMMAND` / `catalog_command` prefix,
-including a Python interpreter, a helper copied into scratch, and the catalog path.
+including a Python interpreter, a helper copied into scratch, and its catalog path. Worker
+commands point to the group view; global policy commands point to the complete run catalog.
 Append one of these commands to that prefix:
 
 ```text
@@ -143,12 +187,12 @@ fit the serialized-byte cap, including JSON escaping. Errors are structured JSON
 a nonzero exit status. The helper requires only the Python standard library.
 
 Queries read the live, atomically replaced catalog. Reports themselves are immutable,
-so pagination of a report remains stable while new reports arrive. The complete
-catalog also contains task/frontier state for policies that need omitted task details.
+so pagination of a report remains stable while new reports arrive. The global
+catalog also contains the full task frontier. Group catalogs contain local tasks and their
+visible reports, along with the group's import set and attempt count.
 The helper uses already-granted shell/file capabilities; the inspected HMZ read-only
 presets retain shell execution while restricting writes. If a particular harness cannot
 execute the command, use its permitted file-reading tools on the supplied catalog path.
-Live DeepSeek/Opus authorization and remote interpreter placement have not been tested.
 
 ## Budgets and limits
 
@@ -157,7 +201,10 @@ Live DeepSeek/Opus authorization and remote interpreter placement have not been 
 | `report_context=12` | Maximum additional cards beyond required own/source pins. |
 | `context_max_bytes=24576` | Exact UTF-8 byte cap of the worker shared packet; minimum 8192. |
 | `policy_context_bytes=65536` | Conservative serialized JSON cap for the built-in model/reviewer evidence snapshot; minimum 8192. |
-| `context_scope={}` | Exact optional applicability mapping; no kernel-specific fields required. |
+| `context_scope={}` | Exact optional applicability mapping inside the group's visible reports. |
+| `group_count=1` | Group count; initial tasks are assigned round-robin. |
+| `max_workers_per_group=None` | Optional concurrency cap for each group. |
+| `max_turns_per_group=None` | Optional charged-attempt budget across each group's tasks. |
 
 These limits do not bound the entire model turn or its tools' later output. Root/task
 instructions and the reviewer's complete final proposal batch remain separate. Python
@@ -170,7 +217,7 @@ Current retrieval scans a run-local JSON catalog and the controller retains exac
 per-task delivery sets. This is suitable for validating the collaboration mechanism;
 large-scale indexing, cross-run memory, remote stores, semantic search, automatic
 truth resolution, live mid-turn push, read-access auditing and custom selector subflows
-remain extensions. Evaluate these before claiming hundred-agent scaling.
+remain extensions.
 
 ## Validation and the next case study
 
@@ -178,8 +225,9 @@ Tests exercise chronological noise, old relevant evidence, own/source pinning,
 noncontiguous acknowledgement, interruption/retry, concurrent publication, scope
 conflicts, negative candidates, oversized Unicode payloads, full pagination, read-only
 helper behavior, model-policy excerpts and failures that preserve unrelated work.
-Integration tests use real HMZ fake flows, Git and a CPU evaluator. They do not establish
-real-model search quality or GPU throughput.
+Group coverage includes local views, exact imports, cross-group source admission and
+compatibility of the default single-group contract. Integration tests use real HMZ fake
+flows, Git and a CPU evaluator.
 
 Use the [high-throughput preparation template](examples/high_throughput/TASK.md) for
 the next case study. Compare information selection while keeping the worker models,

@@ -1,13 +1,10 @@
 # Collaboration contracts and roadmap
 
 Braid separates the question **what should we explore next?** from **how should one
-attempt run?** A reusable flow needs both useful defaults and explicit boundaries for
-changing either answer. Its proposed contribution is a small, inspectable collaboration
-contract around a changing search frontier, not a new cast of model roles or a new database.
-
-This document distinguishes implemented behavior in this branch from proposed extensions.
-The current executor operates on Git artifacts; broader domain support is a direction, not
-a claim that every existing HMZ flow is immediately compatible.
+attempt run?** A reusable flow needs useful defaults and explicit ways to change either answer. Braid
+organizes tasks into parallel groups, preserves source discoveries, and lets a policy direct
+both continued work and new experiments. The current executor works on Git artifacts;
+compatible HMZ executor subflows use the same attempt contract.
 
 ## 3C and the three search levels
 
@@ -20,6 +17,12 @@ mapping or three mandatory runtime phases.
 | Parallel sampling | Independent attempts increase the chance of finding a good result. | Basic resource coordination; final result collection. |
 | Complementary exploration | Tasks cover different hypotheses and adjust effort using findings. | Communication makes overlap visible; coordination changes allocation. |
 | Collaborative search | Findings from different tasks change a shared decision or motivate a joint experiment. | Communication and coordination support evidence reuse and recomposition. |
+
+| 3C | Question the template answers | Mechanism |
+| --- | --- | --- |
+| Communication | Who sees which discoveries, and how can they recover what they missed? | Publishing, retrieval, source IDs, group views and cross-group imports. |
+| Coordination | What runs next, who runs it, and how much effort can it receive? | Joint scheduling of continuations and proposals; group/global limits; priority, pause and resume. |
+| Collaboration | How does another worker's finding change the work? | Reuse in an existing task, or a sourced joint experiment with a specific question to test. |
 
 This interpretation applies the lens from Shannon Shen's
 [collaboration-layer article](https://www.agentsand.app/blog/collaboration-layer)
@@ -61,13 +64,14 @@ and checked integration. Braid does not claim these abilities are unique. Its op
 setting permits a nonwinning or negative discovery to inform a new experiment; combining
 sources still requires a fresh evaluation. Lean is not required for that contract.
 
-## Five responsibilities
+## Responsibilities
 
 | Responsibility | Contract | Authority boundary |
 | --- | --- | --- |
-| Task | Objective, checkpoint, provenance, lifecycle and attempt budget. | The controller admits and schedules tasks. Expansion can coexist with its parent. |
+| Task | Objective, group, checkpoint, provenance, lifecycle and attempt budget. | The controller admits and schedules tasks. Expansion can coexist with its parent. |
+| Group | Local discoveries, imported report IDs, concurrency cap and attempt budget. | Workers share within the group; global policy selects cross-group transfers. |
 | Discovery | A reported finding, pinned artifact and optional receipt. | Retained independently of whether its candidate improves the score. |
-| Policy | A snapshot in, structured proposals and rationale out. | Advises; cannot bypass admission, provenance or capacity checks. |
+| Policy | A global snapshot in; proposals, imports, task controls and rationale out. | The controller validates and applies the decision. |
 | Executor | A bounded attempt in its assigned environment, returning a `TurnReport`. | Produces artifacts and findings; does not certify its own score. |
 | Evaluation | Checks the frozen candidate against the task's metric contract. | A model's approval cannot replace an evaluator receipt. |
 
@@ -76,34 +80,41 @@ LLM-backed subflow. A strong model can supply policy judgments without becoming 
 authority for leases, recovery or measured promotion. Review and integration remain
 separate: review judges a proposal; integration constructs and evaluates a candidate.
 
-```mermaid
-flowchart TD
-    subgraph Current[Implemented contracts]
-        C[Controller and task frontier] --> E[Compatible executor flow]
-        E --> V[Freeze and optional evaluation]
-        V --> D[Persisted discovery]
-        D --> P[Worker or custom policy]
-        P -->|Validated proposals| C
-        D --> J[Derived search.json catalog]
-        J --> Q[Scoped search and bounded context]
-        Q -->|Pinned, relevant and unread cards| E
-        Q -->|Evidence excerpts| P
-    end
-    J -.-> S[Future remote or indexed store]
-```
+![Parallel groups and controller-mediated collaboration](assets/architecture.svg)
 
-Solid paths are implemented; dashed paths are roadmap items. Publication occurs after
-the optional evaluator, before fallible decision-policy work. This is not live streaming
-of findings during an unfinished worker turn.
+### Groups, task histories and provenance
+
+`group_count` defines a flat set of collaboration scopes. Initial tasks are assigned
+round-robin; each group may run one or several workers under `max_workers_per_group`.
+`max_turns_per_group` counts attempts across all of a group's tasks, including interrupted
+attempts. Every dispatch also respects the global and per-task limits.
+
+Group membership is separate from the source graph. An expanded task may keep running
+alongside its parent. A joint task may cite several histories, including imported reports,
+without waiting for their source tasks to finish or win. A group needs no additional leader
+agent: the same controller owns the frontier and applies the policy's decisions.
+
+The sharing path is concrete:
+
+1. Workers publish reports with stable IDs into their group view.
+2. Global policy examines the full frontier and catalog.
+3. `Decision.shares` imports selected IDs into a destination group.
+4. Existing tasks can use them, or a new proposal can cite them in the same decision.
+
+Shares are applied before proposal admission. A transfer preserves the original report,
+candidate and evaluator references; it does not expose the source group's whole history.
+The [sharing contract](SHARING.md) gives the JSON and query examples.
 
 ### Decisions and executors in this branch
 
-- With `policy_flow=None`, worker proposals remain the default.
-- A compatible `policy_flow` receives `PolicyInput` and returns `Decision`. It can use
-  ordinary Python rules without calling a model, or call its bound coordinator.
-- The built-in model policy offers global and hybrid modes. Hybrid retains worker-led
-  local exploration and lets a coordinator propose cross-task synthesis. Both use the
-  same controller admission rules; optional synthesis review remains separate.
+- With `policy_flow=None`, workers propose exploration or synthesis within their own group.
+  Cross-group imports and assignments require a configured global policy.
+- A compatible `policy_flow` receives global `PolicyInput` and returns `Decision`. Python
+  rules and model-backed policies can use the same `shares`, `prioritize`, `pause`, `resume`
+  and `proposals` fields.
+- The built-in model policy offers global and hybrid modes. Hybrid retains a share of
+  local exploration and lets the coordinator propose synthesis. Both modes support
+  cross-group imports and task controls; optional synthesis review remains separate.
 - A compatible `executor_flow` receives the assigned `worker` and `workdir` bindings and
   returns `TurnReport`. More specialized role/environment requirements need an explicit
   adapter. A bounded Flame-Chase-style loop can be such an executor; an arbitrary
@@ -118,9 +129,10 @@ additional contract Braid requires rather than replacing that facility.
 
 ## Shared information: protocol first, storage second
 
-`FlowContext.state` remains authoritative and `search.json` is a derived catalog. The
-branch now pins each task's previous report and sources, combines relevant historical
-findings with unread delivery, and provides read-only scoped search/get/paginated read.
+`FlowContext.state` remains authoritative. Global `search.json` and per-group
+`search-group-N.json` files are derived catalogs. Within the group's visible reports,
+selection pins each task's previous report and sources, combines relevant history with
+unread findings, and provides read-only search/get/paginated read.
 The worker packet and built-in model/reviewer evidence snapshot have explicit byte caps.
 See [the sharing contract](SHARING.md) for exact behavior and CLI examples.
 
@@ -128,7 +140,8 @@ See [the sharing contract](SHARING.md) for exact behavior and CLI examples.
 | --- | --- |
 | Publish | The controller records a completed turn, exact candidate and optional receipt. No mid-turn worker publication API. |
 | Get/read | The helper resolves an exact discovery ID and returns full or paginated source text. IDs and candidate commits remain stable. |
-| Query | Deterministic lexical retrieval with exact scope/task/commit filters; missing scope is explicitly unknown. |
+| Query | Deterministic lexical retrieval inside the assigned group view, with scope/task/commit filters. |
+| Share | Global policy imports exact IDs into an existing group; the controller persists the import set. |
 | Poll | At attempt dispatch, select a bounded set of unread cards. No live subscription service. |
 | Acknowledge | Successful result publication confirms only the exact offered IDs. It does not certify understanding or experimental use. |
 
@@ -179,8 +192,8 @@ every delivered finding. Distinguish delivery, explicit citation, experimental u
 measured value when evaluating a new collaboration mechanism.
 
 The additional Braid semantics are evidence-linked proposal admission, independent
-parent/child lifecycles, separate durable decisions, and replaceable policy/executor
-contracts. `Expand` and `Synthesize` are flow-level operations over these records; they
+parent/child lifecycles, group views and imports, durable scheduling decisions, and
+replaceable policy/executor contracts. `Expand` and `Synthesize` are flow-level operations over these records; they
 do not need new global HMZ SDK commands merely to deserve names.
 
 An extracted report adapter should retain redelivery-before-ack, cursor recovery,
@@ -195,8 +208,11 @@ result persistence. Reuse and novelty both need explicit behavior tests.
 Policy judgments and high-level orchestration can both use an LLM. They need not be two
 separate models. The deterministic controller remains responsible for validating and
 committing transitions, reserving resources, charging attempts and rejecting stale results.
-In this version, `Decision` proposes new experiments; it does not grant arbitrary task
-cancellation, reprioritization or resource-limit changes.
+`Decision` can import discoveries, admit experiments, prioritize ready tasks, pause further
+attempts and resume paused work. A pause lets a running attempt finish; resume still checks
+remaining budgets. Policies cannot change the configured limits. If all remaining tasks
+are paused and none are running, the flow returns with saved state; it does not automatically
+run another planning turn.
 
 An operating-system analogy is more precise than assigning one agent the role of a CPU:
 the policy chooses scheduling/search strategy, the controller implements lifecycle
@@ -231,9 +247,10 @@ workers from testing joint ideas just to manufacture an advantage for dynamic ta
 
 The second versus first arm tests allocation; the third versus second tests boundary
 revision; the third versus fourth tests whether broad initial scopes already suffice.
-These are proposed experiment arms, not implemented allocation modes in this branch.
-Current Braid can add follow-up and synthesis tasks, but has no general priority,
-cancellation or existing-task rewrite API.
+These are experiment designs rather than preset policy modes. The current `Decision`
+contract supplies priority, pause/resume and new-task admission, so a custom policy can
+compare allocation alone with allocation plus revised task boundaries. Existing task
+objectives remain unchanged; a new objective is represented by a new task.
 
 A controlled preliminary test can use enumerable objectives with either separable terms
 or hidden pairwise interactions. Every arm must be allowed to evaluate joint candidates
@@ -243,24 +260,22 @@ If adaptive allocation or broad fixed tasks match explicit restructuring, prefer
 simpler mechanism. More messages, larger task graphs and stronger supervisor models are
 not substitutes for this comparison.
 
-### Implementation sequence
+### Implementation and next steps
 
-1. **Policy and executor contracts — implemented in this branch.** Preserve worker-only
-   behavior; accept Python/model policies and compatible executor flows. Check malformed
-   results, bounded retries, stale sources, duplicate decisions, cancellation and resume.
-   A child must not promote its own candidate or escape its assigned capabilities.
-2. **Scoped discoveries — initial implementation in this branch.** Pin continuity,
-   select relevant/unread cards, expose scoped search/get/read, and persist exact offered
-   IDs and acknowledgement records. Tests cover recovery, noncontiguous selection,
-   contradictions, applicability, byte bounds and real helper use. Read-access auditing,
-   semantic retrieval and large-scale indexing remain TODO; claimed use is not causality.
-3. **Scheduling and adapters — TODO.** Separate slow policy work from worker dispatch;
-   record snapshot versions and revalidate proposals before admission. Add explicit
-   resource-aware executors as needed. Dependency semantics, including AND/OR proof
-   obligations, require their own contract and are not implied by provenance edges.
-4. **Case studies and ablations — TODO.** Compare independent sampling, report sharing,
-   complementary allocation and synthesis under equal model/GPU/wall-time budgets.
-   Keep executor, evaluator and workload fixed when testing a collaboration mechanism.
+1. **Policy and executor contracts — implemented.** Worker-only behavior, Python/model
+   policies and compatible executor subflows share explicit inputs and outputs. Results
+   persist before policy calls; decision application is recoverable and idempotent.
+2. **Scoped discoveries — implemented.** Continuity, relevant/unread selection, group-local
+   search/get/read, exact imports and per-task acknowledgements use the same retained records.
+3. **Group scheduling — implemented.** Round-robin initial assignment, group/global concurrency
+   and attempt limits, ready-task priority, pause and resume. Default single-group parameters
+   preserve existing saved-run contracts.
+4. **Scheduling and adapters — next.** Decouple slow policy calls from dispatch and add
+   resource-aware executors where a task needs them. AND/OR proof obligations would need
+   their own dependency contract; provenance alone does not imply it.
+5. **Case studies and ablations — next.** Compare independent sampling, report sharing,
+   adaptive allocation and joint experiments with fixed worker, evaluator and workload budgets.
+   Test one-worker groups before increasing within-group concurrency.
 
 For high-throughput kernel exploration, a candidate study could test whether discoveries
 about packing/layout and grouped compute motivate a new joint experiment. This is a
@@ -269,6 +284,5 @@ cross-task discovery reuse, time/GPU-hours to a target, synthesis success rate a
 best validated end-to-end throughput under fixed latency/correctness constraints.
 Isolated kernel speedups are diagnostic, not the final success criterion.
 
-The decisive comparison is the incremental value of information reuse and recomposition
-after accounting for their costs. This branch does not establish arbitrary-flow
-compatibility, hundred-agent scaling, or a 1.2× end-to-end improvement.
+The decisive comparison is the incremental value of information reuse and joint
+experiments after accounting for their costs.

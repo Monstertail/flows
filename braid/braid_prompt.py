@@ -117,7 +117,14 @@ def _discovery(
 ) -> dict:
     result = {
         key: copy.deepcopy(value[key])
-        for key in ("id", "task_id", "generation", "commit", "references")
+        for key in (
+            "id",
+            "task_id",
+            "origin_group_id",
+            "generation",
+            "commit",
+            "references",
+        )
         if key in value
     }
     result["report"] = _report(
@@ -158,7 +165,14 @@ def policy_prompt(view: dict, *, max_bytes: int = 65536) -> dict:
     shared = view.get("shared_context", {})
     cards = shared.get("discoveries") or view.get("discoveries", {})
     reasons = shared.get("reasons", {})
-    priority = {"running": 0, "ready": 1, "blocked": 2, "complete": 3, "expired": 4}
+    priority = {
+        "running": 0,
+        "ready": 1,
+        "paused": 2,
+        "blocked": 3,
+        "complete": 4,
+        "expired": 5,
+    }
     ordered_tasks = sorted(
         tasks,
         key=lambda key: (
@@ -221,13 +235,47 @@ def policy_prompt(view: dict, *, max_bytes: int = 65536) -> dict:
                     clipped_tasks.append(key)
             result["tasks"][key] = entry
         result["task_count"] = len(tasks)
+        groups = view.get("groups", {})
+        trigger_group = tasks[trigger_task].get("group_id", "group-1")
+        selected_groups = sorted(groups, key=lambda key: key != trigger_group)[
+            : max(4, task_limit)
+        ]
+        result["groups"] = {}
+        result["imports"] = {}
+        omitted_imports = {}
+        for key in selected_groups:
+            group = copy.deepcopy(groups[key])
+            if "objective" in group and group["objective"] is not None:
+                group["objective"], clipped = _text(group["objective"], limit)
+                if clipped:
+                    group["excerpted_fields"] = ["objective"]
+            members = [
+                entry
+                for entry in tasks.values()
+                if entry.get("group_id", "group-1") == key
+            ]
+            group["task_count"] = len(members)
+            group["running"] = sum(
+                entry.get("status") == "running" for entry in members
+            )
+            group["ready"] = sum(entry.get("status") == "ready" for entry in members)
+            result["groups"][key] = group
+            imports = view.get("imports", {}).get(key, [])
+            result["imports"][key] = imports[-task_limit:]
+            omitted_imports[key] = max(0, len(imports) - task_limit)
+        result["group_count"] = len(groups)
+        ready = view.get("ready", [])
+        result["ready"] = ready[:task_limit]
         result["context_excerpt"] = {
             "max_bytes": max_bytes,
             "omitted_tasks": len(tasks) - len(result["tasks"]),
             "clipped_task_ids": clipped_tasks,
             "objective_clipped": clipped_objective,
             "selected_report_count": len(cards),
-            "details": "Use catalog search/get/read for full reports; read catalog_path for omitted tasks.",
+            "omitted_groups": len(groups) - len(selected_groups),
+            "omitted_imports": omitted_imports,
+            "omitted_ready": max(0, len(ready) - task_limit),
+            "details": "Use catalog search/get/read for full reports; read catalog_path for omitted tasks, groups and imports.",
         }
         if len(json.dumps(result, allow_nan=False).encode("utf-8")) <= max_bytes:
             return result

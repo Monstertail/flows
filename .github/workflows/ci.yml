@@ -17,7 +17,7 @@ env:
   FORCE_COLOR: "1"
 
 # The lockfile, ruff and pytest on Linux and macOS, as humanfia/.github's uv-python-ci runs them,
-# with flame_chasoid's tests run apart, against the hmz its `hmz-flame-chasoid` group pins.
+# with flame_chasoid and Braid tested against the HMZ their flow adapters use.
 jobs:
   lint:
     name: lint
@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        suite: [flows, flame_chasoid]
+        suite: [flows, flame_chasoid, braid]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,9 +60,14 @@ jobs:
           enable-cache: true
 
       - if: matrix.suite == 'flows'
-        run: uv run --locked pytest --ignore=tests/flame_chasoid
+        run: uv run --locked pytest --ignore=tests/flame_chasoid --ignore=tests/braid
 
       - if: matrix.suite == 'flame_chasoid'
         run: >-
           uv run --locked --no-default-groups --group dev --group hmz-flame-chasoid
           pytest tests/flame_chasoid
+
+      - if: matrix.suite == 'braid'
+        run: >-
+          uv run --locked --no-default-groups --group dev --group hmz-flame-chasoid
+          pytest tests/braid

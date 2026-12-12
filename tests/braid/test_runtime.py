@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -355,7 +356,10 @@ async def test_hybrid_policy_keeps_local_proposal_when_coordinator_abstains_at_c
         task = json.loads(prompt.split("\nTASK: ", 1)[1].splitlines()[0])
         proposals = []
         if task["id"] == "task-2":
-            catalog = Path(prompt.split("Full discovery catalog (read only): ", 1)[1])
+            command = shlex.split(
+                prompt.split("\nCATALOG COMMAND: ", 1)[1].splitlines()[0]
+            )
+            catalog = Path(command[command.index("--catalog") + 1])
             async with asyncio.timeout(5):
                 while "task-1:1" not in json.loads(catalog.read_text())["reports"]:
                     await asyncio.sleep(0.005)

@@ -19,11 +19,11 @@ dev = [
     "pytest-timeout>=2.3",
     "ruff>=0.16.5",
 ]
-# The hmz every flow but flame_chasoid is tested against: their tests read the interface each
+# The hmz every flow but flame_chasoid and braid is tested against: tests read the interface each
 # declares as that hmz reports it.
 hmz = ["hmz @ git+https://github.com/humanfia/humanize@754d74a2ba5af633a5e75c32c3e4356552884e68"]
-# flame_chasoid is tested against the hmz the flowverse installs with, its Permission presets
-# and per-limit grace included.
+# flame_chasoid and braid use the hmz the flowverse installs with, including Permission
+# presets, per-limit grace and the subflow pool interface.
 hmz-flame-chasoid = ["hmz @ git+https://github.com/humanfia/humanize@2ace4953ba2de3653c919fd01041b729c3fbc30c"]
 
 [tool.uv]

@@ -195,8 +195,9 @@ def test_exact_candidate_receipt_and_direction() -> None:
 
 
 def test_configuration_and_rotation() -> None:
+    assert Limits(initial_workers=4, max_workers=2).initial_workers == 4
     with pytest.raises(ValueError):
-        Limits(initial_workers=4, max_workers=2)
+        Limits(initial_workers=2, group_count=3)
     assert not any(use_alternate("none", n) for n in range(1, 5))
     assert [use_alternate("alternate", n) for n in range(1, 5)] == [
         False,

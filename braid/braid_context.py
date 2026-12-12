@@ -207,6 +207,7 @@ def _card(record: dict, chars: int) -> dict:
     return {
         "id": record["id"],
         "task_id": record.get("task_id"),
+        "origin_group_id": record.get("origin_group_id", "group-1"),
         "generation": record.get("generation"),
         "commit": record.get("commit"),
         "report": body,

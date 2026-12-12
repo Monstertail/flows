@@ -61,6 +61,13 @@ Use actual HMZ binding names from your installation.
 Additional flow params:
 
 ```text
+initial_workers=3
+group_count=3
+max_workers=3
+max_workers_per_group=1
+max_turns_per_group=8
+policy_flow=:model_policy
+policy_params={"mode":"global"}
 report_context=12
 context_max_bytes=24576
 policy_context_bytes=65536
@@ -68,6 +75,20 @@ context_scope.hardware=MI355X
 context_scope.workload=throughput
 evaluation_parallelism=1
 ```
+
+This starts three groups with one active worker each. The planner assigns three
+initial hypotheses; follow-ups stay in the source group unless the controller
+chooses another destination. Keep the group boundaries around hypotheses or coupled
+decisions rather than permanently naming groups after model components. For example,
+one group may test producer layout, another consumer tiling, and another the shared
+schedule. A controller can import an exact report into another group so an existing
+task can use it, or propose a joint experiment with those sources.
+
+To give each group more parallel capacity, increase `initial_workers`, `max_workers`
+and `max_workers_per_group`; the same sharing and decision contract applies. Initial
+tasks may outnumber concurrent workers and wait in the ready queue. The group turn
+limit counts all attempts, including interruptions; model spending and evaluator
+allowances remain separate budgets.
 
 Change the scope values to the actual contract. `evaluation_parallelism=1` serializes
 this run's evaluator processes; it does not reserve a GPU against other jobs. Use an

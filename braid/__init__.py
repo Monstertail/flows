@@ -74,6 +74,9 @@ class Envs(EnvCollection):
 class Params(FlowParams):
     initial_workers: int = Field(default=3, ge=1)
     max_workers: int | None = Field(default=8, ge=1)
+    group_count: int = Field(default=1, ge=1)
+    max_workers_per_group: int | None = Field(default=None, ge=1)
+    max_turns_per_group: int | None = Field(default=None, ge=1)
     max_queued_tasks: int = Field(default=64, ge=1)
     max_new_tasks_per_turn: int = Field(default=2, ge=0)
     max_turns_per_task: int = Field(default=3, ge=1)
@@ -166,23 +169,21 @@ async def model_policy(
     params: ModelPolicyParams,
     ctx: FlowContext,
 ) -> Decision:
-    """Optional reference policy: local worker exploration plus model-proposed synthesis."""
+    """Reference policy for shared evidence, frontier choices and joint experiments."""
     view = PolicyInput.model_validate_json(task)
     cap = min(16, view.limits.max_new_tasks_per_turn)
-    if cap == 0:
-        return Decision(proposals=[], reason="New-task admission is disabled.")
     sources = {**view.discoveries, view.trigger.id: view.trigger}
+    trigger_group = view.tasks[view.trigger.task_id].group_id
     local = [
         p
         for p in view.trigger.report.proposals
         if p.kind == "explore"
+        and p.group_id in (None, trigger_group)
         and all(
             s in sources and sources[s].task_id == view.trigger.task_id
             for s in p.sources
         )
     ]
-    if params.mode == "hybrid" and len({r.task_id for r in sources.values()}) < 2:
-        return Decision(proposals=local[:cap], reason="No cross-task evidence yet.")
     kept_local = local[: cap // 2] if params.mode == "hybrid" else []
     slots = cap - len(kept_local)
     instruction = (
@@ -195,12 +196,21 @@ async def model_policy(
         view.model_dump(mode="json"), max_bytes=view.prompt_max_bytes
     )
     decision = await actor.run(
-        "Decide which new experiments, if any, merit the remaining search budget. "
+        "Choose the next use of the search budget: continuing existing work, sharing a "
+        "useful discovery, or admitting a new experiment. "
         "Do not edit files or assume proposed changes already work. "
         "Findings can be tentative; evaluator receipts, when present, measure candidates. "
         "Negative results can be useful sources. Abstain when there is no concrete new question. "
         + instruction
         + "Use the read-only catalog command to search historical findings and expand excerpts. "
+        + "Groups share their own published reports. To make a report from another group "
+        + "available, add shares with its exact source IDs and the destination group_id. "
+        + "A proposal's group_id defaults to the triggering task's group. Cross-group "
+        + "sources must be imported there; shares are applied before proposals. Prefer "
+        + "sharing evidence with an existing task when a new task is unnecessary. "
+        + "Use prioritize for ready task IDs, pause to stop future attempts, and resume "
+        + "for paused tasks that still have budget. Running attempts finish normally. "
+        + "Consider groups, ready tasks, concurrent workers and remaining turn budgets. "
         + "Reported scope and source attributions are hypotheses; a receipt evaluates the candidate, "
         + "not every claim in its report.\n"
         + f"Return at most {slots} proposals.\nPOLICY INPUT:\n{json.dumps(rendered)}",
@@ -218,7 +228,7 @@ async def model_policy(
         # Reserving room for a possible joint experiment must not discard local
         # exploration when the coordinator abstains, including with cap=1.
         chosen.extend(local[len(kept_local) : len(kept_local) + cap - len(chosen)])
-    return Decision(proposals=chosen, reason=decision.reason)
+    return decision.model_copy(update={"proposals": chosen})
 
 
 @flow(agents=WorkerAgents, envs=TurnEnvs, params=FlowParams, name="work", hidden=True)
@@ -298,8 +308,17 @@ async def braid(
         raise ValueError("run Braid from the Git repository root")
     if await git(root, "status", "--porcelain"):
         raise ValueError("Braid requires a clean source checkout")
+    contract_params = params.model_dump(mode="json")
+    # Default group settings preserve the contract of existing one-group runs.
+    for key, default in (
+        ("group_count", 1),
+        ("max_workers_per_group", None),
+        ("max_turns_per_group", None),
+    ):
+        if contract_params[key] == default:
+            contract_params.pop(key)
     contract = hashlib.sha256(
-        json.dumps([task, params.model_dump(mode="json")], sort_keys=True).encode()
+        json.dumps([task, contract_params], sort_keys=True).encode()
     ).hexdigest()
     current = await git(root, "rev-parse", "HEAD")
     if "braid" in state:
@@ -324,28 +343,48 @@ async def braid(
     await scratch.write(
         "braid_catalog.py", Path(__file__).with_name("braid_context.py").read_bytes()
     )
-    catalog_command = shlex.join(
-        [
-            sys.executable,
-            str(scratch.workdir / "braid_catalog.py"),
-            "--catalog",
-            str(scratch.workdir / "search.json"),
-            "--max-bytes",
-            str(params.context_max_bytes),
-        ]
-    )
+
+    def catalog_path(group_id: str | None = None) -> PurePosixPath:
+        name = "search.json" if group_id is None else f"search-{group_id}.json"
+        return scratch.workdir / name
+
+    def query_command(group_id: str | None = None) -> str:
+        return shlex.join(
+            [
+                sys.executable,
+                str(scratch.workdir / "braid_catalog.py"),
+                "--catalog",
+                str(catalog_path(group_id)),
+                "--max-bytes",
+                str(params.context_max_bytes),
+            ]
+        )
+
+    catalog_command = query_command()
     prefix = f"refs/hmz/braid/{search.run_id}"
     evaluation_slots = asyncio.Semaphore(params.evaluation_parallelism)
+    published_catalogs: dict[str, str] = {}
 
     async def save() -> None:
         state["braid"] = search.model_dump(mode="json")
         # JSON is the derived, readable view; FlowState is authoritative on resume.
-        await scratch.write(
-            "search.json.tmp", search.model_dump_json(indent=2).encode()
+        views = {"search.json": search.model_dump(mode="json")}
+        views.update(
+            {
+                catalog_path(group_id).name: search.group_catalog(group_id)
+                for group_id in search.groups
+            }
         )
-        code, _, err = await scratch.exec(["mv", "search.json.tmp", "search.json"])
-        if code:
-            raise RuntimeError(f"could not publish search catalog: {err[-500:]}")
+        for name, view in views.items():
+            payload = json.dumps(view, ensure_ascii=False, indent=2).encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            if published_catalogs.get(name) == digest:
+                continue
+            await scratch.write(f"{name}.tmp", payload)
+            code, _, err = await scratch.exec(["mv", f"{name}.tmp", name])
+            if code:
+                raise RuntimeError(f"could not publish search catalog: {err[-500:]}")
+            published_catalogs[name] = digest
         if search.best is not None:
             await git(root, "update-ref", f"{prefix}/best", search.best.commit)
 
@@ -403,17 +442,22 @@ async def braid(
                 "explicitly claimed corrections. Cite report IDs, not guessed scores. "
                 "Keep durable evidence in the candidate's allowed paths or existing artifact "
                 "references; this temporary worktree is removed after the turn. "
+                "Your group can inspect its members' published discoveries and controller-imported "
+                "sources. Use the assigned group catalog; do not inspect another group's catalog, "
+                "private worktree or the controller's global state. Follow-up proposals remain "
+                "in your group; the controller handles cross-group imports and assignments. "
                 f"Propose at most {params.max_new_tasks_per_turn} new tasks.\n\n"
                 f"ROOT OBJECTIVE: {task}\nCURRENT REPORT ID: {report_id}\n"
+                f"GROUP: {spec.group_id}\n"
                 f"TASK: {spec.model_dump_json()}\n"
                 f"ALLOWED PATHS: {json.dumps(params.allowed_paths)}\n"
                 f"SHARED CONTEXT: {json.dumps(source_view, ensure_ascii=False, separators=(',', ':'))}\n"
-                f"CATALOG COMMAND: {catalog_command}\n"
+                f"CATALOG COMMAND: {query_command(spec.group_id)}\n"
                 "Append `search --query TEXT` (optionally `--scope key=value`), "
                 "`get REPORT_ID`, or `read REPORT_ID --offset N --length N`. "
                 "Search returns excerpts; read paginates the complete report. These operations "
                 "are read-only and do not acknowledge delivery.\n"
-                f"Full discovery catalog (read only): {scratch.workdir}/search.json"
+                f"Group discovery catalog (read only): {catalog_path(spec.group_id)}"
             )
             if params.executor_flow is None:
                 report = await work(
@@ -443,6 +487,7 @@ async def braid(
             commit=commit,
             report=report,
             receipt=receipt,
+            origin_group_id=spec.group_id,
         )
 
     def decision_view(discovery: Discovery) -> PolicyInput:
@@ -476,6 +521,9 @@ async def braid(
                 shared_context=shared,
                 catalog_command=catalog_command,
                 prompt_max_bytes=params.policy_context_bytes,
+                groups=search.groups,
+                imports=search.imports,
+                ready=search.ready,
             ).model_dump_json()
         )
 
@@ -562,6 +610,7 @@ async def braid(
                     input_hash=input_hash,
                     error=error,
                 ),
+                global_policy=params.policy_flow is not None,
             )
             await save()
 
@@ -574,7 +623,9 @@ async def braid(
     if not search.tasks:
         initial = await plan(
             f"Propose exactly {params.initial_workers} distinct, complementary, falsifiable "
-            f"exploration objectives for the task. Do not edit files.\n{task}",
+            f"exploration objectives for the task. They will be assigned round-robin to "
+            f"{params.group_count} groups, whose members share discoveries. "
+            f"Do not edit files.\n{task}",
             agents={"reader": planner},
             envs={"workdir": root},
             params=FlowParams(),
@@ -606,7 +657,7 @@ async def braid(
                         if spec.last_report is not None:
                             pinned.insert(0, spec.last_report)
                         view = build_context(
-                            search.model_dump(mode="json"),
+                            search.group_catalog(spec.group_id),
                             query=spec.objective,
                             pinned_ids=pinned,
                             acknowledged=search.delivered.get(spec.id, []),

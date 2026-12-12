@@ -288,3 +288,35 @@ def test_missing_trigger_task_is_explicit() -> None:
     del view["tasks"]["task-2"]
     with pytest.raises(ValueError, match="trigger task"):
         policy_prompt(view)
+
+
+def test_group_frontier_is_bounded_without_changing_origin_or_destination_ids():
+    view = snapshot()
+    for index, item in enumerate(view["tasks"].values(), 1):
+        item["group_id"] = f"group-{index}"
+    view["trigger"]["origin_group_id"] = "group-2"
+    view["trigger"]["report"]["proposals"][0]["group_id"] = "group-1"
+    view["groups"] = {
+        f"group-{index}": {
+            "id": f"group-{index}",
+            "turns": index,
+            "objective": "An independent hypothesis with a long history " * 1000,
+        }
+        for index in range(1, 101)
+    }
+    view["imports"] = {
+        key: [f"report-{index}:1" for index in range(100)] for key in view["groups"]
+    }
+    view["ready"] = [f"ready-{index}" for index in range(100)]
+    result = policy_prompt(view, max_bytes=8192)
+    assert len(json.dumps(result).encode()) <= 8192
+    assert result["trigger"]["origin_group_id"] == "group-2"
+    assert result["trigger"]["report"]["proposals"][0]["group_id"] == "group-1"
+    assert result["group_count"] == 100
+    assert result["context_excerpt"]["omitted_groups"] > 0
+    assert result["context_excerpt"]["omitted_ready"] > 0
+    assert result["context_excerpt"]["omitted_imports"]["group-2"] > 0
+    for key, group in result["groups"].items():
+        assert group["id"] == key
+        assert group["turns"] == view["groups"][key]["turns"]
+        assert set(result["imports"][key]) <= set(view["imports"][key])
