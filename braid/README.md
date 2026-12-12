@@ -1,5 +1,9 @@
 # Braid
 
+<p align="center">
+  <img src="assets/braid-logo.png" alt="Braid mascot: three agent strands woven into a braid" width="360">
+</p>
+
 **Independent exploration, collaborative synthesis.**
 
 Braid is a model-agnostic flow for adaptive parallel exploration. It starts with a configurable
@@ -14,6 +18,29 @@ optional alternating workers or a compatible HMZ subflow; no particular provider
 Expand/Synthesize decisions can come from workers, a Python policy, or a model-backed policy.
 The current artifact adapter
 works on versioned Git artifacts and can use an independent, task-specific evaluator.
+
+## Why "Braid"?
+
+A **braid** weaves distinct strands together while each strand remains traceable. In this
+flow, the strands are exploration histories: workers keep pursuing their own questions,
+publish discoveries, and use findings from other strands to motivate new experiments.
+An expanded task can coexist with its parent. A synthesis cites multiple histories and
+produces a fresh candidate that must be evaluated in its own right. The mascot's three
+agent strands illustrate this idea; they do not impose a three-worker limit.
+
+Braid targets the gap between **sharing a report** and **changing the search because of
+that report**. Parallel lanes can communicate useful findings while leaving a shared
+assumption or a cross-task question without an explicit owner. Braid provides a small
+contract for turning that evidence into an admitted follow-up or joint experiment,
+preserving its sources and measured outcome. Even a candidate that loses globally can
+contribute a useful discovery.
+
+Existing HMZ flows already provide report sharing, and recursive proof flows already
+support dynamic decomposition and checked reuse. Braid's proposed contribution is a
+reusable, configurable contract for evidence-driven exploration in settings where local
+improvements may interact and composition needs fresh evaluation. Its practical benefit
+still needs comparison against strong existing flows. See the
+[design comparison and evaluation plan](COLLABORATION.md).
 
 ## Architecture
 
@@ -68,6 +95,21 @@ automatically measures coupling
 strength, estimate information gain, semantically deduplicate hypotheses or optimize
 budget allocation. Whether particular expansion or synthesis decisions help is an empirical
 question.
+
+### Current sharing boundary
+
+Completed discoveries are retained in resumable state and a readable `search.json`
+catalog. Automatic prompt selection currently uses the newest reports across the run
+plus the task's explicit source reports; it does not rank them by relevance. A continuing
+task's own previous report is not separately pinned, so it can fall out of the recent
+window even though its checkpoint, report ID and full catalog remain available.
+`report_context` limits report count, not the assembled context's token or byte size.
+
+Task-history pinning, bounded unread delivery, scoped retrieval and evidence-use tracking
+are follow-up work, not implemented capabilities. The first step is to reuse compatible
+HMZ/PFC persistence and delivery components, then add only the discovery-selection
+semantics they do not provide. Increasing the context window alone does not establish
+useful sharing. See [Shared information](COLLABORATION.md#shared-information-protocol-first-storage-second).
 
 ## Customize decisions and execution independently
 
