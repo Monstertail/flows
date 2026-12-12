@@ -8,9 +8,11 @@ experiments, including joint tasks drawing on multiple exploration histories. Th
 admits, schedules and retires tasks asynchronously within the run's resource and budget limits.
 New discoveries can change the decomposition of the problem without restarting unrelated work.
 
-Braid is a coordination policy, not a prescribed cast of agents. A worker can use any compatible
+Braid is a coordination template, not a prescribed cast of agents. A worker can use any compatible
 HMZ model/harness. A separate planner or reviewer is optional. Tasks may use a single worker or
-optional alternating workers; no particular provider or model is required. The current adapter
+optional alternating workers or a compatible HMZ subflow; no particular provider or model is required.
+Expand/Synthesize decisions can come from workers, a Python policy, or a model-backed policy.
+The current artifact adapter
 works on versioned Git artifacts and can use an independent, task-specific evaluator.
 
 ## Architecture
@@ -42,9 +44,10 @@ provenance rather than blocking dependencies or a demand to merge all source pat
 
 ### Who decides?
 
-The planner proposes the initial objectives. After that, **workers propose; the controller
-admits and schedules; an optional reviewer reviews synthesis proposals; the optional
-evaluator judges candidates.** There is no mandatory central LLM that replans every worker.
+The planner proposes the initial objectives. After that, **a policy proposes; the controller
+admits and schedules; an optional reviewer reviews the final synthesis proposals; the optional
+evaluator judges candidates.** The default policy uses the worker's proposals directly. There
+is no mandatory central LLM that replans every worker.
 
 At the start of a turn, a worker receives its task checkpoint, recent discoveries
 (`report_context`, default 12), and its pinned source reports. The worker may abstain or
@@ -52,17 +55,97 @@ propose follow-up experiments. The controller checks that source IDs exist and a
 that synthesis draws on at least two distinct tasks, that an explicitly chosen base belongs
 to the sources, and that exact-duplicate and capacity limits permit admission. With a reviewer
 configured, unapproved synthesis proposals are rejected. Admitted tasks enter the ready queue.
+Expand does not replace its parent: parent continuation and child admission are separate decisions.
 
 Exploration normally starts from the reporting task's candidate. Synthesis starts from the
 best validated commit (or the baseline if there is none), unless a source commit is selected
 explicitly. It is a fresh experiment, not an automatic multi-parent Git merge. A nonwinning
 or negative result remains available for later exploration.
 
-The current policy is intentionally small: worker-generated proposals, bounded fan-out,
-exact duplicate suppression and asynchronous scheduling. It does not yet measure coupling
+The default policy is intentionally small: worker-generated proposals, bounded fan-out,
+exact duplicate suppression and asynchronous scheduling. Neither it nor the reference model policy
+automatically measures coupling
 strength, estimate information gain, semantically deduplicate hypotheses or optimize
 budget allocation. Whether particular expansion or synthesis decisions help is an empirical
 question.
+
+## Customize decisions and execution independently
+
+The extension points are ordinary [HMZ subflows](https://humanfia.ai/humanize/builder/calling-flows),
+loaded by `load(ref)`. Python rules and model-backed reasoning use the same proposal contract;
+the controller remains deterministic. No callback object is serialized into HMZ params.
+
+| Extension | Input and output | Binding contract |
+| --- | --- | --- |
+| `policy_flow` | JSON `PolicyInput` task text → `Decision` JSON object | Optional `coordinator` agent and `workspace` environment; empty collections work for pure Python. |
+| `executor_flow` | Assigned task prompt → `TurnReport` JSON object | Optional `worker` agent and `workdir` environment, explicitly bound to the isolated task worktree. |
+
+Each child can return a matching Pydantic model or mapping. Unknown roles, unbound resource
+pools and invalid output schemas are rejected. The child receives only capabilities granted by
+the enclosing flow. Existing flows with different roles or outputs need an adapter; extra
+capabilities require an appropriately declared enclosing flow. This is not arbitrary-flow
+compatibility or automatic permission expansion.
+
+### Decision choices
+
+| Configuration | Behavior |
+| --- | --- |
+| No `policy_flow` | Use the worker's proposed experiments. |
+| A Python flow | Generate, filter or replace proposals from the current snapshot without a model call. |
+| `policy_flow=:model_policy`, `policy_params.mode=global` | A read-only coordinator selects or generates proposals from cross-task evidence. |
+| `policy_flow=:model_policy`, `policy_params.mode=hybrid` | Keep a share of local worker exploration; ask the coordinator for synthesis; refill unused slots with local proposals if it abstains. |
+
+The model policy defaults to `hybrid` and skips model consultation until evidence from two tasks
+is available. Its quota rule is a reference policy, not a claim to optimal allocation. With a
+single proposal slot it may choose synthesis; if the coordinator abstains, local work is retained.
+`coordinator` defaults to `worker` narrowed to read-only. Binding a different model is optional;
+`reviewer` remains a separate synthesis gate and is never made a writer by these settings.
+
+```sh
+# Add to a Braid run to use the included model policy:
+# -p policy_flow=:model_policy -p policy_params.mode=hybrid
+# Optionally bind -a coordinator=your-harness/your-model
+
+# Or use the included pure Python rules example:
+# -p policy_flow=/absolute/path/to/flows/braid/examples/rules_policy:rules_policy
+# -p policy_params.max_pending=8 -p policy_params.allow_synthesis=false
+```
+
+The [rules example](examples/rules_policy/__init__.py) has no model or Braid-private imports.
+To write a richer policy, read `PolicyInput` from the task text and return
+`{"proposals": [...], "reason": "..."}`. Its snapshot contains the current discovery and receipt,
+task frontier, incumbent, limits, recent/pinned reports and the catalog path. It is a JSON copy,
+not a reference to live controller state. Source validation, capacity and the evaluator remain
+outside the policy. Policy subflows are trusted Python code, not an adversarial sandbox.
+
+### Execution choices and recovery
+
+`executor_flow` replaces one worker attempt, independently of `policy_flow`. A bounded coding
+loop, review loop or compatible Flame-Chase wrapper can implement that attempt. Braid still
+freezes its result, evaluates the exact commit, and admits follow-up proposals. A text claim of
+success cannot replace an evaluator receipt. Configure child arguments with `executor_params`.
+The first adapter binds one worker; arbitrary multi-role executors and GPU pool mappings remain
+TODO rather than silently reusing the reviewer as a writer.
+
+Results are published and persisted **before** policy/review calls. Decisions retain the original
+worker report, the final proposal batch, policy reference, input hash and review outcome. Ordinary
+policy failure records an empty decision; it does not erase findings or repeat the worker.
+Interrupted decisions have their own charged attempt counter, and applied decisions are idempotent.
+An interrupted, uncommitted policy call may run again; exactly-once model invocation is not promised.
+
+`policy_budget` and `executor_budget` accept HMZ `Budget` objects/mappings. They inherit the outer
+budget when absent. A `BudgetExceeded` from either currently stops new dispatch and drains existing
+pipelines; it is not automatically treated as a successful child result. An adapter that uses
+budget exhaustion as its normal stopping rule should handle that rule and return its report.
+
+Policies currently run serially at completed-result boundaries: existing workers keep running,
+but a slow policy delays new dispatch. The executor is **restarted as a new charged attempt**
+after interruption; arbitrary child-state resume is not implemented. `max_workers` bounds outer
+pipelines, not additional agents spawned inside a custom executor. Pin external flow references
+to a Git revision for reproducibility; mutable local policy code is not content-fingerprinted.
+
+See [Collaboration design and TODO](COLLABORATION.md) for the shared-information protocol,
+3C mapping, comparison with existing flows and staged extension plan.
 
 ## Design perspective
 
@@ -125,6 +208,7 @@ exposed as a bounded subflow; this implementation does not claim parity with PFC
 | `planner` | No | Generates the initial complementary objectives; defaults to the worker narrowed to read-only. |
 | `reviewer` | No | Reviews synthesis proposals in a read-only turn; does not determine scores or write candidates. |
 | `alternate` | Only for `rotation=alternate` | Alternates as a writer within a task. |
+| `coordinator` | No | Read-only model consulted by a configured policy; defaults to the worker narrowed to read-only. |
 
 All bindings are runtime configuration. For example, a cheap coding model can fill `worker`
 and a stronger model can fill `reviewer`; a homogeneous team or no reviewer is equally valid.
@@ -139,7 +223,7 @@ BRAID_FLOW=/absolute/path/to/flows/braid
 WORKER=your-harness/your-model
 REVIEWER=your-harness/your-review-model
 
-hmz exec -f "$BRAID_FLOW" \
+hmz exec -f "$BRAID_FLOW:braid" \
   -a worker="$WORKER" \
   -a reviewer="$REVIEWER" \
   -p initial_workers=4 \
@@ -185,6 +269,13 @@ research artifacts and reports but does not declare a validated best candidate.
 | `evaluation_parallelism` | `1` | Independent limit on concurrent evaluator commands. |
 | `evaluation_timeout` | `3600` | Timeout in seconds for each evaluation command. |
 | `report_context` | `12` | Recent discovery count supplied to workers, in addition to their pinned sources. |
+| `policy_flow` | `None` | Compatible HMZ decision flow; unset uses worker proposals. |
+| `policy_params` | `{}` | JSON configuration for that decision flow. |
+| `policy_budget` | `None` | Optional child HMZ budget for a policy call. |
+| `max_policy_attempts` | `2` | Charged policy/review attempts per published report, including interrupted calls. |
+| `executor_flow` | `None` | Compatible HMZ executor flow; unset runs one worker turn. |
+| `executor_params` | `{}` | JSON configuration for that executor flow. |
+| `executor_budget` | `None` | Optional child HMZ budget for one executor attempt. |
 
 The flow ends when the frontier is exhausted or its HMZ budget stops further work. Task
 proposals are processed at completed turn boundaries. The first implementation uses a finite
@@ -205,6 +296,10 @@ review decisions. `FlowContext.state` is authoritative; a JSON view and raw eval
 in run scratch space. Attempt counters are reserved before dispatch, so interruption cannot
 provide unlimited free retries. Resume requires the same objective, parameters and source HEAD.
 Worktrees left by an abrupt process death may need manual cleanup; their candidate refs are retained.
+Old state records remain readable with defaults for new decision fields; cross-version run resume
+is not guaranteed because new parameters change the saved contract hash. Within this version,
+pending decisions resume separately from completed workers. Continued parents now enter FIFO
+before their new children because result publication precedes policy admission.
 
 The Git adapter is meant for cooperative agents, not an adversarial security sandbox. Linked
 worktrees share Git objects and the machine. Use a protected evaluator and OS/container
@@ -214,10 +309,13 @@ lease. The new flow does not yet integrate HMZ GPU EnvPool or PFC receipt-backed
 
 ## Validation and case studies
 
-The model-free controller tests cover dynamic growth, finite and unlimited worker caps,
-provenance, optional review, rotation, and resume. Git-adapter tests run real local Git worktrees
-and independent toy evaluation. Full HMZ fake/live runtime compatibility, formatting checks,
-remote environments and real-model/GPU experiments remain to be validated.
+Controller tests cover dynamic growth, provenance, review, rotation, interruption and idempotent
+decision admission. Adapter and end-to-end tests use the real HMZ fake runtime pinned at
+`2ace4953ba2de3653c919fd01041b729c3fbc30c`, real Git worktrees and an independent toy evaluator.
+They cover default/Python/model policies, compatible executor subflows, final-batch review,
+capability/output rejection and preservation of discoveries after policy failure. These tests do
+not demonstrate real-model quality, compatibility with every HMZ version, remote execution,
+GPU performance, large-scale throughput or superiority over another flow.
 
 High-throughput kernel optimization is one case study. An appropriate experiment tests whether
 findings about producer layout and consumer computation can generate a better joint candidate,

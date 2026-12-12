@@ -1,0 +1,9 @@
+format = "0"
+type = "flow"
+id = "braid_rules_policy"
+name = "Braid rules policy example"
+
+[entries.rules_policy]
+function = "__init__:rules_policy"
+name = "Rules policy"
+description = "A model-free Python policy for Braid proposal selection."

@@ -9,3 +9,8 @@ url = "git+https://github.com/humanfia/flows#braid"
 function = "__init__:braid"
 name = "Braid"
 description = "Expand and contract independent exploration tasks, then synthesize evidence-linked joint candidates using configurable workers and an optional evaluator."
+
+[entries.model_policy]
+function = "__init__:model_policy"
+name = "Braid model policy"
+description = "Optional read-only global or hybrid proposal policy for Braid."

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "braid"))
-from braid_git import (  # noqa: E402
+from braid_git import (
     allowed_changes,
     evaluate,
     freeze,
@@ -24,8 +24,12 @@ class Env:
         self.workdir = workdir
 
     async def exec(self, argv: list[str], *, timeout: float = 0):
-        proc = await asyncio.create_subprocess_exec(*argv, cwd=self.workdir,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=self.workdir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
         out, err = await asyncio.wait_for(proc.communicate(), timeout or None)
         return proc.returncode, out.decode(), err.decode()
 
@@ -57,7 +61,16 @@ async def test_exact_tree_independent_evaluation_and_scope(tmp_path: Path) -> No
     (root_path / "candidate").write_text("1")
     (root_path / "evaluator.py").write_text('print("SCORE:", open("candidate").read())')
     await git(root, "add", "--all")
-    await git(root, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "base")
+    await git(
+        root,
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "base",
+    )
     baseline = await git(root, "rev-parse", "HEAD")
     writer = Env(tmp_path / "worker")
     await git(root, "worktree", "add", "--detach", str(writer.workdir), baseline)
@@ -65,8 +78,14 @@ async def test_exact_tree_independent_evaluation_and_scope(tmp_path: Path) -> No
     candidate = await freeze(writer, root, "refs/hmz/braid/test/1")
     eval_env = Env(tmp_path / "evaluation")
     await git(root, "worktree", "add", "--detach", str(eval_env.workdir), candidate)
-    args = dict(baseline=baseline, label="SCORE", command=f"{sys.executable} evaluator.py",
-                allowed=["candidate"], log_id="test", timeout=5)
+    args = dict(
+        baseline=baseline,
+        label="SCORE",
+        command=f"{sys.executable} evaluator.py",
+        allowed=["candidate"],
+        log_id="test",
+        timeout=5,
+    )
     receipt = await evaluate(root, eval_env, scratch, commit=candidate, **args)
     assert receipt.valid and receipt.score == 7 and receipt.commit == candidate
     assert await git(root, "rev-parse", "HEAD") == baseline
