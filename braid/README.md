@@ -76,8 +76,9 @@ admits and schedules; an optional reviewer reviews the final synthesis proposals
 evaluator judges candidates.** The default policy uses the worker's proposals directly. There
 is no mandatory central LLM that replans every worker.
 
-At the start of a turn, a worker receives its task checkpoint, recent discoveries
-(`report_context`, default 12), and its pinned source reports. The worker may abstain or
+At the start of a turn, a worker receives its task checkpoint, its previous report and
+explicit sources, plus relevant historical findings and unread notices
+(`report_context`, default 12 additional cards). The worker may abstain or
 propose follow-up experiments. The controller checks that source IDs exist and are distinct,
 that synthesis draws on at least two distinct tasks, that an explicitly chosen base belongs
 to the sources, and that exact-duplicate and capacity limits permit admission. With a reviewer
@@ -96,20 +97,46 @@ strength, estimate information gain, semantically deduplicate hypotheses or opti
 budget allocation. Whether particular expansion or synthesis decisions help is an empirical
 question.
 
-### Current sharing boundary
+### Shared discoveries
 
-Completed discoveries are retained in resumable state and a readable `search.json`
-catalog. Automatic prompt selection currently uses the newest reports across the run
-plus the task's explicit source reports; it does not rank them by relevance. A continuing
-task's own previous report is not separately pinned, so it can fall out of the recent
-window even though its checkpoint, report ID and full catalog remain available.
-`report_context` limits report count, not the assembled context's token or byte size.
+Completed reports remain in HMZ resumable state and a derived `search.json` catalog.
+Every worker receives a bounded context packet with:
 
-Task-history pinning, bounded unread delivery, scoped retrieval and evidence-use tracking
-are follow-up work, not implemented capabilities. The first step is to reuse compatible
-HMZ/PFC persistence and delivery components, then add only the discovery-selection
-semantics they do not provide. Increasing the context window alone does not establish
-useful sharing. See [Shared information](COLLABORATION.md#shared-information-protocol-first-storage-second).
+- Its own previous report and explicit sources, pinned independently of recency.
+- Historical discoveries selected by deterministic lexical relevance.
+- Unread reports, with source-task round-robin selection within the batch.
+- Reported contradictions or supersessions concerning its sources or previously used
+  discoveries. These notices remain visible across a scope mismatch, clearly flagged.
+
+Each card preserves its report ID, candidate commit and available receipt. Long content
+is explicitly excerpted; the prompt provides a read-only `CATALOG COMMAND` with `search`,
+`get` and paginated `read`. Search supports exact scope, task and commit filters. Missing
+scope is marked unknown; `--require-scope` requires all requested scope keys. Scope and
+findings are worker claims, not facts certified by the candidate's evaluator.
+
+`context_max_bytes` bounds the serialized shared packet; `policy_context_bytes` bounds
+the evidence snapshot shown to the built-in model policy and reviewer. These are byte
+limits, not whole-turn token limits. The root instruction and complete final review
+decision are separate. Custom Python policies retain the full validated input and can
+use its `shared_context` excerpt when calling their own models.
+
+The controller saves the exact offered IDs, packet bytes and SHA-256 before dispatch.
+Only successful result publication acknowledges those IDs. Failure or interruption
+leaves them unread; a concurrent new report is never acknowledged by an older snapshot.
+`used_sources` records worker attribution, separately from delivery. Unknown references
+are flagged and excluded from controller-validated relationships without discarding the
+completed candidate. Neither delivery nor attribution proves a performance gain.
+
+This reuses HMZ state, shell/file environments and Git artifacts and adapts PFC's
+delivery contract to task-addressed discoveries. PFC's private `ReportBus` is tied to its
+fixed lanes, directory layout and independently shipped flow, so Braid does not import
+that entire runtime or introduce a second authoritative database. The search-then-read
+pattern follows the [Collaboration Layer](https://www.agentsand.app/blog/collaboration-layer)
+and [Hub interface](https://github.com/agentsand-app/hub/blob/14bc153476c725c7ba48bdfc692ae0b0d8f547ab/services/plugins/integrations/codex-agent-hub/plugins/agent-hub/skills/agent-hub/SKILL.md).
+
+See [Sharing contracts and examples](SHARING.md) for report fields, query usage, failure
+behavior and remaining limits. The catalog is run-local; this is not a distributed
+knowledge service, semantic retriever or cross-run memory system.
 
 ## Customize decisions and execution independently
 
@@ -156,7 +183,8 @@ single proposal slot it may choose synthesis; if the coordinator abstains, local
 The [rules example](examples/rules_policy/__init__.py) has no model or Braid-private imports.
 To write a richer policy, read `PolicyInput` from the task text and return
 `{"proposals": [...], "reason": "..."}`. Its snapshot contains the current discovery and receipt,
-task frontier, incumbent, limits, recent/pinned reports and the catalog path. It is a JSON copy,
+task frontier, incumbent, limits, selected full reports, bounded `shared_context` and the
+catalog path/command. It is a JSON copy,
 not a reference to live controller state. Source validation, capacity and the evaluator remain
 outside the policy. Policy subflows are trusted Python code, not an adversarial sandbox.
 
@@ -310,7 +338,10 @@ research artifacts and reports but does not declare a validated best candidate.
 | `score_label` | `SCORE` | Exact single metric output field. |
 | `evaluation_parallelism` | `1` | Independent limit on concurrent evaluator commands. |
 | `evaluation_timeout` | `3600` | Timeout in seconds for each evaluation command. |
-| `report_context` | `12` | Recent discovery count supplied to workers, in addition to their pinned sources. |
+| `report_context` | `12` | Additional relevant/unread cards, beyond own-history and source pins; at most 1000. |
+| `context_max_bytes` | `24576` | Serialized UTF-8 byte cap for the worker's shared discovery packet; minimum 8192. |
+| `policy_context_bytes` | `65536` | JSON evidence-snapshot byte cap for the built-in model policy/reviewer; minimum 8192. |
+| `context_scope` | `{}` | Exact applicability filters for automatic selection; unknown scope stays visible and flagged. |
 | `policy_flow` | `None` | Compatible HMZ decision flow; unset uses worker proposals. |
 | `policy_params` | `{}` | JSON configuration for that decision flow. |
 | `policy_budget` | `None` | Optional child HMZ budget for a policy call. |
@@ -333,12 +364,13 @@ must stay within the allowed path contract, pass the evaluator, and produce a fi
 be considered for the best ref. The original repository checkout and its branch are not
 intentionally updated by the publisher; a best ref is available for explicit inspection or adoption.
 
-The catalog includes task states, source report IDs, retained commits, evaluation receipts and
-review decisions. `FlowContext.state` is authoritative; a JSON view and raw evaluator logs live
+The catalog includes task states, source report IDs, retained commits, evaluation receipts,
+context delivery records and review decisions. `FlowContext.state` is authoritative; a JSON view,
+exact offered context packets and raw evaluator logs live
 in run scratch space. Attempt counters are reserved before dispatch, so interruption cannot
 provide unlimited free retries. Resume requires the same objective, parameters and source HEAD.
 Worktrees left by an abrupt process death may need manual cleanup; their candidate refs are retained.
-Old state records remain readable with defaults for new decision fields; cross-version run resume
+Old state records remain readable with defaults for new decision/delivery fields; cross-version run resume
 is not guaranteed because new parameters change the saved contract hash. Within this version,
 pending decisions resume separately from completed workers. Continued parents now enter FIFO
 before their new children because result publication precedes policy admission.
@@ -359,10 +391,17 @@ capability/output rejection and preservation of discoveries after policy failure
 not demonstrate real-model quality, compatibility with every HMZ version, remote execution,
 GPU performance, large-scale throughput or superiority over another flow.
 
+Sharing tests cover old relevant findings, own/source continuity, exact-ID acknowledgements,
+failed-turn redelivery, scope conflicts/unknown conditions, bounded Unicode payloads, paginated
+read-only retrieval, policy excerpts and context-preparation failures that preserve unrelated work.
+They exercise real helper commands and candidate evaluation without using model or GPU services.
+
 High-throughput kernel optimization is one case study. An appropriate experiment tests whether
 findings about producer layout and consumer computation can generate a better joint candidate,
 then revises the exploration frontier using the new evidence. Compare with Parallel Flame Chase
 and ordinary parallel workers under the same models, scope, workloads and evaluation budgets.
+The [high-throughput task template](examples/high_throughput/TASK.md) specifies what to freeze,
+what evidence workers should retain, and how to compare sharing modes before spending GPU time.
 
 See also [Parallel Flame-Chase](https://humanfia.ai/flows/flame-chase),
 [Recursive Lean Prover](https://github.com/humanfia/recursive-lean-prover-flow),

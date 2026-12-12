@@ -7,12 +7,15 @@ import contextlib
 import hashlib
 import json
 import shlex
+import sys
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal, NotRequired
 
 from braid_adapters import invoke_executor, invoke_policy
+from braid_context import build_context
 from braid_git import evaluate, freeze, git, validate_paths
+from braid_prompt import policy_prompt
 from braid_state import (
     Decision,
     DecisionRecord,
@@ -82,7 +85,10 @@ class Params(FlowParams):
     allowed_paths: list[str] = Field(default_factory=list)
     evaluation_timeout: float = Field(default=3600, gt=0)
     evaluation_parallelism: int = Field(default=1, ge=1)
-    report_context: int = Field(default=12, ge=1)
+    report_context: int = Field(default=12, ge=1, le=1000)
+    context_max_bytes: int = Field(default=24576, ge=8192)
+    policy_context_bytes: int = Field(default=65536, ge=8192)
+    context_scope: dict[str, str] = Field(default_factory=dict, max_length=16)
     policy_flow: str | None = None
     policy_params: dict[str, JsonValue] = Field(default_factory=dict)
     policy_budget: Budget | None = None
@@ -104,6 +110,13 @@ class Params(FlowParams):
             raise ValueError("evaluation needs a command and explicit allowed_paths")
         if "\n" in self.score_label or ":" in self.score_label:
             raise ValueError("score_label must name one output field")
+        if any(
+            not k.strip() or len(k) > 64 or len(v) > 256
+            for k, v in self.context_scope.items()
+        ):
+            raise ValueError(
+                "context scope needs nonblank keys up to 64 and values up to 256 characters"
+            )
         if self.policy_params and self.policy_flow is None:
             raise ValueError("policy_params requires policy_flow")
         if self.executor_params and self.executor_flow is None:
@@ -178,13 +191,19 @@ async def model_policy(
         else "Select, revise or replace worker proposals using the current frontier. "
     )
     actor = agents["coordinator"]
+    rendered = policy_prompt(
+        view.model_dump(mode="json"), max_bytes=view.prompt_max_bytes
+    )
     decision = await actor.run(
         "Decide which new experiments, if any, merit the remaining search budget. "
         "Do not edit files or assume proposed changes already work. "
         "Findings can be tentative; evaluator receipts, when present, measure candidates. "
         "Negative results can be useful sources. Abstain when there is no concrete new question. "
         + instruction
-        + f"Return at most {slots} proposals.\nPOLICY INPUT:\n{task}",
+        + "Use the read-only catalog command to search historical findings and expand excerpts. "
+        + "Reported scope and source attributions are hypotheses; a receipt evaluates the candidate, "
+        + "not every claim in its report.\n"
+        + f"Return at most {slots} proposals.\nPOLICY INPUT:\n{json.dumps(rendered)}",
         session=await actor.spawn(),
         env=envs["workspace"],
         output_schema=Decision,
@@ -300,6 +319,21 @@ async def braid(
         )
     state["braid"] = search.model_dump(mode="json")
     scratch = await root.derive_scratch(f"braid-{search.run_id}")
+    # Reuse the existing shell/file capabilities. The helper is self-contained,
+    # read-only, and shipped with this independently installable flow directory.
+    await scratch.write(
+        "braid_catalog.py", Path(__file__).with_name("braid_context.py").read_bytes()
+    )
+    catalog_command = shlex.join(
+        [
+            sys.executable,
+            str(scratch.workdir / "braid_catalog.py"),
+            "--catalog",
+            str(scratch.workdir / "search.json"),
+            "--max-bytes",
+            str(params.context_max_bytes),
+        ]
+    )
     prefix = f"refs/hmz/braid/{search.run_id}"
     evaluation_slots = asyncio.Semaphore(params.evaluation_parallelism)
 
@@ -361,11 +395,24 @@ async def braid(
                 "You may read source commits through Git. Do not change the evaluation contract, "
                 "other worktrees, shared state or Git refs. Findings are untrusted hypotheses, not "
                 "official measurements. Do not run the official evaluator yourself. "
+                "Shared discovery cards may be excerpts; read the exact report before relying on "
+                "missing experimental conditions. Scope mismatch means its measurement cannot be "
+                "transferred directly; an idea can still motivate a new experiment. "
+                "Use scope/tags for reported conditions, evidence_refs for durable artifacts, "
+                "used_sources for discoveries actually used, and supersedes/contradicts for "
+                "explicitly claimed corrections. Cite report IDs, not guessed scores. "
+                "Keep durable evidence in the candidate's allowed paths or existing artifact "
+                "references; this temporary worktree is removed after the turn. "
                 f"Propose at most {params.max_new_tasks_per_turn} new tasks.\n\n"
                 f"ROOT OBJECTIVE: {task}\nCURRENT REPORT ID: {report_id}\n"
                 f"TASK: {spec.model_dump_json()}\n"
                 f"ALLOWED PATHS: {json.dumps(params.allowed_paths)}\n"
-                f"RECENT DISCOVERIES AND PINNED SOURCES: {json.dumps(source_view)}\n"
+                f"SHARED CONTEXT: {json.dumps(source_view, ensure_ascii=False, separators=(',', ':'))}\n"
+                f"CATALOG COMMAND: {catalog_command}\n"
+                "Append `search --query TEXT` (optionally `--scope key=value`), "
+                "`get REPORT_ID`, or `read REPORT_ID --offset N --length N`. "
+                "Search returns excerpts; read paginates the complete report. These operations "
+                "are read-only and do not acknowledge delivery.\n"
                 f"Full discovery catalog (read only): {scratch.workdir}/search.json"
             )
             if params.executor_flow is None:
@@ -398,41 +445,62 @@ async def braid(
             receipt=receipt,
         )
 
+    def decision_view(discovery: Discovery) -> PolicyInput:
+        pinned = [
+            discovery.id,
+            *search.tasks[discovery.task_id].sources,
+            *(source for p in discovery.report.proposals for source in p.sources),
+        ]
+        shared = build_context(
+            search.model_dump(mode="json"),
+            query=search.tasks[discovery.task_id].objective
+            + " "
+            + discovery.report.summary,
+            pinned_ids=list(dict.fromkeys(k for k in pinned if k in search.reports)),
+            acknowledged=search.delivered.get(discovery.task_id, []),
+            exclude_task=discovery.task_id,
+            scope=params.context_scope,
+            limit=params.report_context,
+            max_bytes=params.context_max_bytes,
+        )
+        return PolicyInput.model_validate_json(
+            PolicyInput(
+                objective=task,
+                trigger=discovery,
+                tasks=search.tasks,
+                discoveries={k: search.reports[k] for k in shared["discoveries"]},
+                limits=search.limits,
+                best=search.best,
+                direction=search.direction,
+                catalog_path=str(scratch.workdir / "search.json"),
+                shared_context=shared,
+                catalog_command=catalog_command,
+                prompt_max_bytes=params.policy_context_bytes,
+            ).model_dump_json()
+        )
+
     async def decide_pending() -> None:
         # Decision calls are separate from paid worker attempts. A failed policy
-        # cannot erase a discovery or force the worker to repeat successful work.
+        # or context preparation cannot erase findings or repeat completed work.
         for report_id in list(search.pending_decisions):
             discovery = search.reports[report_id]
-            recent = list(search.reports)[-params.report_context :]
-            pinned = [
-                *search.tasks[discovery.task_id].sources,
-                *(source for p in discovery.report.proposals for source in p.sources),
-            ]
-            keys = dict.fromkeys([*recent, *pinned, report_id])
-            view = PolicyInput.model_validate_json(
-                PolicyInput(
-                    objective=task,
-                    trigger=discovery,
-                    tasks=search.tasks,
-                    discoveries={
-                        k: search.reports[k] for k in keys if k in search.reports
-                    },
-                    limits=search.limits,
-                    best=search.best,
-                    direction=search.direction,
-                    catalog_path=str(scratch.workdir / "search.json"),
-                ).model_dump_json()
-            )
-            input_hash = hashlib.sha256(view.model_dump_json().encode()).hexdigest()
+            input_hash = hashlib.sha256(
+                discovery.model_dump_json().encode()
+            ).hexdigest()
             policy_id = params.policy_flow or "worker"
             verdict = None
             error = None
+            view = None
             if not search.reserve_decision(report_id, params.max_policy_attempts):
                 error = "decision attempt limit reached after interruption"
                 decision = Decision(proposals=[], reason=error)
             else:
                 await save()
                 try:
+                    view = decision_view(discovery)
+                    input_hash = hashlib.sha256(
+                        view.model_dump_json().encode()
+                    ).hexdigest()
                     if params.policy_flow is None:
                         decision = Decision(
                             proposals=discovery.report.proposals,
@@ -464,13 +532,17 @@ async def braid(
                 p.kind == "synthesize" for p in decision.proposals
             ):
                 try:
+                    assert view is not None
                     verdict = await review(
                         "Read-only review of the FINAL proposed experiments, not candidate acceptance. "
                         "Return only the zero-based indices of worthwhile synthesis proposals in "
                         "FINAL DECISION. Review scope, evidence, cost and root contract. "
                         "Exploration proposals are not subject to this gate.\n"
                         f"FINAL DECISION: {decision.model_dump_json()}\n"
-                        f"POLICY INPUT (includes current evaluator receipt): {view.model_dump_json()}",
+                        "The policy snapshot uses bounded excerpts; use catalog search/get/read "
+                        "when exact evidence or omitted task details matter.\n"
+                        f"POLICY INPUT (includes current evaluator receipt): "
+                        f"{json.dumps(policy_prompt(view.model_dump(mode='json'), max_bytes=view.prompt_max_bytes))}",
                         agents={"reader": reviewer},
                         envs={"workdir": scratch},
                         params=FlowParams(),
@@ -523,16 +595,61 @@ async def braid(
                     spent = why
             if spent is None:
                 for spec in search.reserve():
-                    recent = list(search.reports)[-params.report_context :]
-                    sources = dict.fromkeys([*recent, *spec.sources])
-                    view = {
-                        key: search.reports[key].model_dump(mode="json")
-                        for key in sources
-                    }
+                    if spent is not None:
+                        search.fail(
+                            spec.id, spec.turns, "budget stopped context preparation"
+                        )
+                        await save()
+                        continue
+                    try:
+                        pinned = [*spec.sources]
+                        if spec.last_report is not None:
+                            pinned.insert(0, spec.last_report)
+                        view = build_context(
+                            search.model_dump(mode="json"),
+                            query=spec.objective,
+                            pinned_ids=pinned,
+                            acknowledged=search.delivered.get(spec.id, []),
+                            exclude_task=spec.id,
+                            scope=params.context_scope,
+                            limit=params.report_context,
+                            max_bytes=params.context_max_bytes,
+                        )
+                        payload = json.dumps(
+                            view, ensure_ascii=False, separators=(",", ":")
+                        ).encode()
+                        search.offer_context(
+                            spec.id,
+                            spec.turns,
+                            list(view["discoveries"]),
+                            hashlib.sha256(payload).hexdigest(),
+                            len(payload),
+                        )
+                        await scratch.write(
+                            f"context-{spec.id}-{spec.turns}.json", payload
+                        )
+                    except (BudgetExceeded, FlowCancelled) as why:
+                        search.fail(spec.id, spec.turns, str(why))
+                        spent = why
+                        await save()
+                        continue
+                    except Exception as why:
+                        # A permanent context/identity budget problem must not keep
+                        # retrying or cancel another task's paid work.
+                        search.fail(
+                            spec.id,
+                            spec.turns,
+                            f"context preparation failed: {why}",
+                            retry=False,
+                        )
+                        await save()
+                        continue
                     # Record the lease and consumed turn before launch.
                     await save()
                     active[asyncio.create_task(execute(spec, view))] = spec
             if not active:
+                if spent is None and search.ready:
+                    continue
                 break
             done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
             for future in done:

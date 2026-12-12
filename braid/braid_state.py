@@ -7,7 +7,7 @@ import json
 import math
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 
 class Record(BaseModel):
@@ -54,6 +54,32 @@ class TurnReport(Record):
     summary: str = Field(min_length=1, max_length=8000)
     findings: list[str] = Field(default_factory=list, max_length=20)
     proposals: list[Proposal] = Field(default_factory=list, max_length=16)
+    # Reported conditions and attributions, not evaluator-certified facts.
+    scope: dict[str, str] = Field(default_factory=dict, max_length=16)
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=16)
+    used_sources: list[str] = Field(default_factory=list, max_length=32)
+    supersedes: list[str] = Field(default_factory=list, max_length=16)
+    contradicts: list[str] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def bounded_metadata(self) -> TurnReport:
+        if any(
+            not k.strip() or len(k) > 64 or len(v) > 256 for k, v in self.scope.items()
+        ):
+            raise ValueError(
+                "scope needs nonblank keys up to 64 and values up to 256 characters"
+            )
+        if any(len(tag) > 128 for tag in self.tags):
+            raise ValueError("a discovery tag exceeds 128 characters")
+        if any(len(ref) > 4096 for ref in self.evidence_refs):
+            raise ValueError("an evidence reference exceeds 4096 characters")
+        for refs in (self.used_sources, self.supersedes, self.contradicts):
+            if any(not ref.strip() or len(ref) > 128 for ref in refs):
+                raise ValueError(
+                    "discovery references must be nonblank IDs up to 128 characters"
+                )
+        return self
 
 
 class ProposalReview(Record):
@@ -95,6 +121,20 @@ class Discovery(Record):
     report: TurnReport
     receipt: Receipt | None = None
     review: ProposalReview | None = None
+    # The controller checks that these IDs existed when the result was published.
+    # The relation's meaning remains the worker's claim.
+    references: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class ContextRecord(Record):
+    """Cards offered to one charged attempt; acknowledgement is not proof of use."""
+
+    task_id: str
+    generation: int = Field(ge=1)
+    report_ids: list[str] = Field(default_factory=list)
+    digest: str = Field(min_length=1)
+    payload_bytes: int = Field(ge=0)
+    acknowledged: bool = False
 
 
 class Decision(Record):
@@ -124,6 +164,9 @@ class PolicyInput(Record):
     best: Receipt | None = None
     direction: Literal["minimize", "maximize"] = "maximize"
     catalog_path: str
+    shared_context: dict[str, JsonValue] = Field(default_factory=dict)
+    catalog_command: str = ""
+    prompt_max_bytes: int = Field(default=65536, ge=8192)
 
 
 class SearchState(Record):
@@ -140,6 +183,8 @@ class SearchState(Record):
     pending_decisions: list[str] = Field(default_factory=list)
     decisions: dict[str, DecisionRecord] = Field(default_factory=dict)
     decision_attempts: dict[str, int] = Field(default_factory=dict)
+    context_records: dict[str, ContextRecord] = Field(default_factory=dict)
+    delivered: dict[str, list[str]] = Field(default_factory=dict)
     events: list[dict[str, str | int]] = Field(default_factory=list)
 
     def event(self, kind: str, **fields: str | int) -> None:
@@ -230,16 +275,56 @@ class SearchState(Record):
             raise ValueError("stale or duplicate worker result")
         return task
 
-    def fail(self, task_id: str, generation: int, reason: str) -> None:
+    def fail(
+        self, task_id: str, generation: int, reason: str, *, retry: bool = True
+    ) -> None:
         task = self._check_lease(task_id, generation)
         task.status = (
-            "expired" if task.turns >= self.limits.max_turns_per_task else "ready"
+            ("expired" if task.turns >= self.limits.max_turns_per_task else "ready")
+            if retry
+            else "blocked"
         )
         if task.status == "ready":
             self.ready.append(task.id)
         self.event(
             "turn_failed", task=task_id, generation=generation, reason=reason[:1000]
         )
+
+    def offer_context(
+        self,
+        task_id: str,
+        generation: int,
+        report_ids: list[str],
+        digest: str,
+        payload_bytes: int,
+    ) -> bool:
+        """Record the exact dispatch snapshot without acknowledging any delivery."""
+        self._check_lease(task_id, generation)
+        if len(set(report_ids)) != len(report_ids) or any(
+            ident not in self.reports for ident in report_ids
+        ):
+            raise ValueError("context contains unknown or duplicate discovery IDs")
+        record = ContextRecord(
+            task_id=task_id,
+            generation=generation,
+            report_ids=list(report_ids),
+            digest=digest,
+            payload_bytes=payload_bytes,
+        )
+        attempt = f"{task_id}:{generation}"
+        previous = self.context_records.get(attempt)
+        if previous is not None:
+            if previous != record:
+                raise ValueError("an offered context snapshot cannot be replaced")
+            return False
+        self.context_records[attempt] = record
+        self.event(
+            "context_offered",
+            task=task_id,
+            generation=generation,
+            reports=len(report_ids),
+        )
+        return True
 
     def consider(self, receipt: Receipt) -> bool:
         """Promotion is separate from task completion and model judgments."""
@@ -295,9 +380,40 @@ class SearchState(Record):
             and discovery.receipt.commit != discovery.commit
         ):
             raise ValueError("receipt is for a different commit")
+        context = self.context_records.get(discovery.id)
+        if context is not None and (
+            context.task_id != task.id or context.generation != task.turns
+        ):
+            raise ValueError("context is for a different attempt")
         # Keep the published report independent of objects retained by the caller.
         discovery = discovery.model_copy(deep=True)
+        discovery.references = {}
+        for relation in ("used_sources", "supersedes", "contradicts"):
+            known = []
+            for ident in dict.fromkeys(getattr(discovery.report, relation)):
+                if ident in self.reports:
+                    known.append(ident)
+                else:
+                    self.event(
+                        "invalid_discovery_reference",
+                        report=discovery.id,
+                        relation=relation,
+                        source=ident,
+                    )
+            discovery.references[relation] = known
         self.reports[discovery.id] = discovery
+        if context is not None:
+            # A noncontiguous relevance selection must never consume skipped IDs.
+            acknowledged = dict.fromkeys(self.delivered.get(task.id, []))
+            acknowledged.update(dict.fromkeys(context.report_ids))
+            self.delivered[task.id] = list(acknowledged)
+            context.acknowledged = True
+            self.event(
+                "context_acknowledged",
+                task=task.id,
+                generation=task.turns,
+                reports=len(context.report_ids),
+            )
         task.last_report = discovery.id
         task.checkpoint = discovery.commit
         if discovery.receipt is not None:

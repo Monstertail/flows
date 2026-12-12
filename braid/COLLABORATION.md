@@ -85,11 +85,11 @@ flowchart TD
         D --> P[Worker or custom policy]
         P -->|Validated proposals| C
         D --> J[Derived search.json catalog]
-        J -->|Next-turn context| E
+        J --> Q[Scoped search and bounded context]
+        Q -->|Pinned, relevant and unread cards| E
+        Q -->|Evidence excerpts| P
     end
-    D -.-> S[Proposed scoped discovery service]
-    S -.->|Query and incremental delivery| E
-    S -.->|Relevant evidence| P
+    J -.-> S[Future remote or indexed store]
 ```
 
 Solid paths are implemented; dashed paths are roadmap items. Publication occurs after
@@ -118,44 +118,42 @@ additional contract Braid requires rather than replacing that facility.
 
 ## Shared information: protocol first, storage second
 
-Today, `FlowContext.state` is authoritative and `search.json` is a derived catalog.
-Prompts include recent discoveries and pinned sources. There is no scoped discovery
-query API, shared SQL service, subscription mechanism or vector index in this branch.
+`FlowContext.state` remains authoritative and `search.json` is a derived catalog. The
+branch now pins each task's previous report and sources, combines relevant historical
+findings with unread delivery, and provides read-only scoped search/get/paginated read.
+The worker packet and built-in model/reviewer evidence snapshot have explicit byte caps.
+See [the sharing contract](SHARING.md) for exact behavior and CLI examples.
 
-The proposed information protocol is:
-
-| Operation | Required meaning |
+| Operation | Current implementation and boundary |
 | --- | --- |
-| `publish` | Idempotently record a discovery with its author, task and attempt. |
-| `get` | Read an exact discovery ID and revision. |
-| `query` | Retrieve relevant findings with explicit scope/version filters. |
-| `poll` | Read incremental notifications after a durable cursor. |
-| `ack` | Confirm consumption, separately from transport delivery. |
+| Publish | The controller records a completed turn, exact candidate and optional receipt. No mid-turn worker publication API. |
+| Get/read | The helper resolves an exact discovery ID and returns full or paginated source text. IDs and candidate commits remain stable. |
+| Query | Deterministic lexical retrieval with exact scope/task/commit filters; missing scope is explicitly unknown. |
+| Poll | At attempt dispatch, select a bounded set of unread cards. No live subscription service. |
+| Acknowledge | Successful result publication confirms only the exact offered IDs. It does not certify understanding or experimental use. |
 
-These are **TODO interfaces**, not existing SDK calls. A useful discovery carries its
-claim, scope, version, source task/attempt, artifact references, evidence, status and
-optional `supersedes` relation. Kernel-specific scope might include hardware, workload,
-dtype and shape; the generic contract should not hardcode them. Evidence status must
-distinguish tentative, checked, contradicted and superseded claims. A failed experiment
-can still supply useful evidence. A checked local claim is not a global score guarantee.
+These are flow-level contracts over existing HMZ facilities, not new SDK commands.
+Optional report fields capture scope, tags, artifact references, attributed sources and
+claimed contradiction/supersession. The controller resolves known IDs separately from
+the original report. Scope and claims remain worker-reported; a candidate's valid
+receipt does not certify every claim. A new relation never deletes an old discovery.
 
-Messages request attention; discoveries preserve reusable evidence; task records control
-execution. Keeping these distinct avoids treating every chat message as established
-knowledge. Large traces and code belong in artifact storage/Git, with references in the
-catalog. Workers should use validated operations, not mutate controller SQL tables.
+This adapts PFC's delivery semantics without importing its fixed-lane private runtime.
+Stable IDs allow noncontiguous relevance selection without acknowledging skipped reports.
+Offered IDs, packet hashes and acknowledgement state persist with the same task state.
+Failure/recovery keeps pending reports available. Search/get/read do not modify state.
 
-For a first local backend, SQLite is sufficient for a searchable discovery index. Keep
-`ctx.state` as the single lifecycle authority and derive the index from retained records
-and a durable outbox. A crash between state persistence and indexing must be repairable
-by replay; event IDs make replay idempotent. Do not introduce two authoritative task
-states through independent writes to HMZ state and SQL. Moving authority into a service
-later would require an explicit migration and recovery protocol.
+Messages request attention; discoveries preserve evidence; task records control execution.
+Large traces and code stay in retained artifacts/Git. Workers use read-only operations
+and structured result fields rather than mutating shared controller records. The helper
+follows the Hub pattern of locating a snippet and then reading its source context.
 
-For multiple machines, expose the same protocol through a service with an appropriate
-database backend. Do not treat a shared SQLite file over a network filesystem as a
-distributed database; SQLite documents the [same-host requirement for WAL](https://www.sqlite.org/wal.html).
-Retrieval should default to the task's sources, relevant recent
-findings and scoped queries, rather than broadcasting the entire history to every worker.
+The initial backend is the existing run-local catalog; no separate index or database is
+needed for this contract. If scale measurements justify an index, make it rebuildable
+from retained records while preserving one lifecycle authority. Cross-run memory, remote
+services, semantic ranking, automatic truth resolution and read-access auditing remain
+extensions. A shared SQLite WAL file over a network filesystem is not a distributed
+database; see SQLite's [same-host requirement](https://www.sqlite.org/wal.html).
 
 ## Staged work and acceptance criteria
 
@@ -171,9 +169,9 @@ automatically a stable SDK primitive.
 | `load`, declared roles, agent sessions and structured outputs | Policies and executors remain normal HMZ subflows. |
 | `FlowContext.state`, budgets, permissions and environment derivation | Reuse persistence and execution services; Braid specifies task and decision transitions. |
 | HMZ environment pools and GPU resource declarations | Use explicit pool bindings for future benchmark adapters, rather than invent another cluster allocator. |
-| PFC JSONL delivery, bounded batches and durable cursors | Consider extracting task-addressed report delivery; do not rebuild equivalent transport around a new database. |
+| PFC JSONL delivery, bounded batches and durable cursors | Adapt unread/ack semantics over existing Braid IDs/state; no extra authoritative log. Extract a shared utility only with a supported standalone packaging contract. |
 | PFC receipt verification and protected Git publication | Consider extracting a bounded evaluation/publication adapter; the smaller standalone Braid adapter does not claim the same guarantees. |
-| PFC facts, knowledge search and experiment records | Inspect and reuse compatible storage/query behavior before implementing scoped discovery retrieval. These are private flow components, and the public Lite entry disables the optional knowledge/experiment modes. |
+| PFC facts, knowledge search and experiment records | The private implementation was inspected; public Lite disables optional knowledge/experiment modes. Current retrieval scans the existing run-local catalog to avoid duplicate storage and private packaging dependencies. Revisit extraction if an index becomes necessary. |
 
 PFC's report cursor advances when the receiving lane successfully records its next report.
 That is a delivery/recovery property, not evidence that a model understood or adopted
@@ -251,9 +249,11 @@ not substitutes for this comparison.
    behavior; accept Python/model policies and compatible executor flows. Check malformed
    results, bounded retries, stale sources, duplicate decisions, cancellation and resume.
    A child must not promote its own candidate or escape its assigned capabilities.
-2. **Scoped discoveries — TODO.** Implement the protocol above with a rebuildable local
-   index. Test cursor replay, duplicate publication, supersession, version filtering and
-   crash recovery. Measure whether retrieved evidence is actually cited and used.
+2. **Scoped discoveries — initial implementation in this branch.** Pin continuity,
+   select relevant/unread cards, expose scoped search/get/read, and persist exact offered
+   IDs and acknowledgement records. Tests cover recovery, noncontiguous selection,
+   contradictions, applicability, byte bounds and real helper use. Read-access auditing,
+   semantic retrieval and large-scale indexing remain TODO; claimed use is not causality.
 3. **Scheduling and adapters — TODO.** Separate slow policy work from worker dispatch;
    record snapshot versions and revalidate proposals before admission. Add explicit
    resource-aware executors as needed. Dependency semantics, including AND/OR proof
