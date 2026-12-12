@@ -16,6 +16,9 @@ def test_the_module_holds_every_variant_as_a_subflow() -> None:
     assert names == {
         "agent_cleanup_flame_chase",
         "agent_cleanup_ralph_loop",
+        "braid",
+        "braid_propose",
+        "braid_review",
         "fixed_interrupt",
         "fixed_interrupt_turn",
         "parallel",
@@ -30,10 +33,11 @@ def test_the_module_holds_every_variant_as_a_subflow() -> None:
 def test_the_module_offers_its_variants_by_name_and_no_bare_one() -> None:
     offered = [name for name, _ in finding._named(FLOW / "__init__.py", FLOW.name)]
 
-    # The turns are hidden, and so is `parallel`: only its Git PR variant is offered.
+    # Internal turns and the older `parallel` entry remain hidden.
     assert offered == [
         "flame_chasoid:agent_cleanup_flame_chase",
         "flame_chasoid:agent_cleanup_ralph_loop",
+        "flame_chasoid:braid",
         "flame_chasoid:fixed_interrupt",
         "flame_chasoid:parallel_git_pr",
     ]

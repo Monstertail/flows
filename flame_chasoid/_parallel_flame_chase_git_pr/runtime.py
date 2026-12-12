@@ -24,7 +24,7 @@ from .leaderboard import (
     validate_leaderboard,
     with_submission,
 )
-from .models import LANES, InitialPlan, LaneCheckpoint, LaneName, LaneReport
+from .models import LANES, InitialPlan, LaneBrief, LaneCheckpoint, LaneName, LaneReport
 from .prompts import git_planning_prompt, lane_prompt, lane_protocol
 from .repository import EXECUTABLES, REFUSED, TOOLS, GitRunPaths
 
@@ -121,6 +121,11 @@ def _count(value: object) -> bool:
 class GitPRRuntime:
     """One run: three A/B lanes, a receipt fast path into a shadow main, and the source."""
 
+    flow_name = "flame_chasoid:parallel_git_pr"
+    retry_instruction = (
+        "Retry with the alternating partner or report a concrete blocker."
+    )
+
     def __init__(
         self,
         task: str,
@@ -160,7 +165,7 @@ class GitPRRuntime:
             await self.prepare()
             prepared = True
             print(
-                f"flame_chasoid:parallel_git_pr · run {self.control['run_id']} · "
+                f"{self.flow_name} · run {self.control['run_id']} · "
                 f"state {self.paths.root}"
             )
             while True:
@@ -665,6 +670,11 @@ class GitPRRuntime:
 
     # -------------------------------------------------------------------- lanes
 
+    def _lane_brief(self, lane: LaneName) -> LaneBrief:
+        """The next task for a lane; derived policies may supply a temporary mission."""
+        plan = InitialPlan.model_validate(self.control["plan"])
+        return next(item for item in plan.lanes if item.lane == lane)
+
     def _identity(self, lane: LaneName) -> dict[str, object]:
         return {
             "version": 1,
@@ -682,8 +692,7 @@ class GitPRRuntime:
         unread = await self._tool("unread", lane.name, json.dumps(cursors))
         identity = self._identity(lane.name)
         lane.actor_at = int(durable.get("next_actor", lane.actor_at)) % 2
-        plan = InitialPlan.model_validate(self.control["plan"])
-        brief = next(item for item in plan.lanes if item.lane == lane.name)
+        brief = self._lane_brief(lane.name)
         previous = self.control["latest_reports"].get(lane.name)
         prompt = lane_prompt(
             objective=self.control["objective"],
@@ -880,7 +889,7 @@ class GitPRRuntime:
             "evidence": [],
             "tests": [],
             "risks": [],
-            "next_step": "Retry with the alternating partner or report a concrete blocker.",
+            "next_step": self.retry_instruction,
             "deliverable": None,
             "submission": None,
             "artifacts": [],
