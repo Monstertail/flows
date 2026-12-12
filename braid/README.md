@@ -15,42 +15,87 @@ works on versioned Git artifacts and can use an independent, task-specific evalu
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    G[Root objective and budget] --> P[Initial task plan]
-    P --> Q[Ready exploration and synthesis tasks]
-    Q --> S[Elastic scheduler]
-    S --> W1[Worker session A]
-    S --> W2[Worker session B]
-    S --> WN[Worker sessions as needed]
-    W1 --> D[Shared discovery catalog]
-    W2 --> D
-    WN --> D
-    W1 --> A[Versioned candidate artifacts]
-    W2 --> A
-    WN --> A
-    A --> E[Optional independent evaluator]
-    E --> D
-    E --> B[Best validated candidate ref]
-    D --> R[Follow-up proposals and multi-source synthesis]
-    R --> V[Optional review of synthesis proposals]
-    V --> Q
-    D --> Q
-```
+![Braid architecture](assets/architecture.svg)
 
 The controller grows and shrinks the active worker population as tasks become ready or finish.
 `initial_workers` sets the initial breadth; `max_workers` caps concurrent task pipelines when set.
 With `max_workers=None` there is no additional worker-count cap in Braid, although task admission,
 turn budgets, evaluator concurrency and the enclosing HMZ budget still apply.
 
-- **Communication:** versioned discoveries, candidate references and evaluation evidence.
-- **Coordination:** asynchronous queue, ownership/leases, admission and resource limits.
-- **Collaboration:** new exploration or synthesis tasks derived from intermediate discoveries,
-  including useful negative results. A joint task can reconsider shared design decisions, rather
-  than being forced to combine all locally winning patches.
+## Search primitives
 
-Source references express provenance, not blocking dependencies. A new candidate is evaluated
-in its own right; a report or an approved proposal is not a passing evaluation.
+![Braid search primitives: publish, expand, synthesize](assets/primitives.svg)
+
+These are conceptual operations, not new HMZ SDK methods. They are expressed by
+structured `TurnReport` and `Proposal` records.
+
+| Operation | Meaning | Current implementation |
+| --- | --- | --- |
+| **Publish** | Retain a discovery whether or not its candidate is best. | Freeze the candidate; record a report and optional evaluator receipt. |
+| **Expand** | Turn findings into new search questions. | Propose `kind="explore"` with source IDs and an optional source base. |
+| **Synthesize** | Reconsider a shared decision using discoveries from different tasks. | Propose `kind="synthesize"` with sources from at least two distinct tasks. |
+| **Continue / retire** | Continue a trajectory or stop spending effort on it. | Requeue on `continue`; retire on `complete` or `blocked`; expire at the attempt limit. |
+
+A fork is a new task starting from a pinned commit; a request is a follow-up task proposal.
+Neither requires a new conversation-fork or messaging API. Source references express
+provenance rather than blocking dependencies or a demand to merge all source patches.
+
+### Who decides?
+
+The planner proposes the initial objectives. After that, **workers propose; the controller
+admits and schedules; an optional reviewer reviews synthesis proposals; the optional
+evaluator judges candidates.** There is no mandatory central LLM that replans every worker.
+
+At the start of a turn, a worker receives its task checkpoint, recent discoveries
+(`report_context`, default 12), and its pinned source reports. The worker may abstain or
+propose follow-up experiments. The controller checks that source IDs exist and are distinct,
+that synthesis draws on at least two distinct tasks, that an explicitly chosen base belongs
+to the sources, and that exact-duplicate and capacity limits permit admission. With a reviewer
+configured, unapproved synthesis proposals are rejected. Admitted tasks enter the ready queue.
+
+Exploration normally starts from the reporting task's candidate. Synthesis starts from the
+best validated commit (or the baseline if there is none), unless a source commit is selected
+explicitly. It is a fresh experiment, not an automatic multi-parent Git merge. A nonwinning
+or negative result remains available for later exploration.
+
+The current policy is intentionally small: worker-generated proposals, bounded fan-out,
+exact duplicate suppression and asynchronous scheduling. It does not yet measure coupling
+strength, estimate information gain, semantically deduplicate hypotheses or optimize
+budget allocation. Whether particular expansion or synthesis decisions help is an empirical
+question.
+
+## Design perspective
+
+| Capability | Braid realization |
+| --- | --- |
+| Communication | Versioned discoveries, candidate references and evidence. |
+| Coordination | Ready queue, leases, capacity, attempt limits and recovery. |
+| Collaboration | Evidence-linked new exploration and joint experiments that can change the decomposition. |
+
+These are complementary mechanisms, not mandatory sequential phases. The
+[Collaboration Layer](https://www.agentsand.app/blog/collaboration-layer) motivates a shared
+layer between agents and the separation of task context from individual sessions. The
+related [Sepo design](https://www.szj.io/posts/sepo.html) uses a shared repository, versioned
+memory and issue/PR workflows. Braid instead focuses on the evolution of a bounded search
+frontier from intermediate findings.
+
+The [Lean Option Tree](https://antoinegg1.github.io/others/lean-check-pipeline/) (LOT) and
+[Recursive Lean Prover](https://github.com/humanfia/recursive-lean-prover-flow) already support
+dynamic proof exploration, asynchronous work and checked reuse of intermediate results.
+Braid does not claim novelty in these abilities.
+
+| | Proof exploration | Braid's measured optimization setting |
+| --- | --- | --- |
+| Search unit | Frozen proof obligation or alternative decomposition | Revisable experiment objective |
+| Cross-task relation | Checked prerequisites and alternative proof routes | Discovery provenance; no requirement that a source wins |
+| Composition | Prove the parent from children, then check the proof | Construct a fresh candidate; rerun the task evaluator |
+| Progress | Discharge a logical obligation | Retain useful evidence independently of the global score |
+
+The difference is the intended search semantics, not a claim that proof agents cannot
+combine or revise tasks. Measured optimization can be nonmonotonic: a valid local change
+can lose globally, and two individually useful changes may interact negatively. Braid makes
+such combinations explicit experiments rather than treating prior successes as guarantees.
+Lean is not required.
 
 ## Relationship to Flame Chase and proof flows
 
