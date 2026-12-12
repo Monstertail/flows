@@ -1,4 +1,6 @@
-# Braid
+# Braid — fixed Git PR pilot
+
+> The general [standalone Braid flow](../../braid/README.md) supports an elastic worker population, arbitrary model bindings and optional rotation. This guide describes the earlier fixed-lane Git PR pilot, preserved for compatibility and as an evaluation/publication baseline.
 
 **Independent exploration, collaborative synthesis.**
 

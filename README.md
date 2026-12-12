@@ -14,7 +14,8 @@ Each flow is shown by its name, its `hmz.toml`'s `name`; its id is what refs, ta
 | Continue Loop | `continue_loop` | The task once, then "continue" in the same session until the budget is spent. | [docs](continue_loop/README.md) |
 | Goal | `goal` | The harness's own /goal: the task set once as the agent's goal, worked until it is met or the budget is spent. | [docs](goal/README.md) |
 | Flame-Chase | `flame_chase` | Two agents take turns on the same task, each turn a fresh session, until the budget is spent. | [docs](flame_chase/README.md) |
-| Flame-Chasoid | `flame_chasoid` | Flame-Chase variants and experimental Braid joint exploration, sharing isolated execution and evaluation. | [docs](flame_chasoid/README.md) |
+| Flame-Chasoid | `flame_chasoid` | Flame-Chase variants and the fixed Git PR Braid pilot. | [docs](flame_chasoid/README.md) |
+| Braid | `braid` | Adaptive parallel exploration: elastic tasks, shared discoveries, and bounded joint synthesis. | [docs](braid/README.md) |
 | RLAR | `rlar` | An actor works in one session until a fresh reviewer, reading the repository each round, says the task is done. | [docs](rlar/README.md) |
 | RLCR | `humanize1` | PolyArch/humanize's gen-idea, gen-plan and RLCR loops: plan first, then build under review. | [docs](humanize1/README.md) |
 

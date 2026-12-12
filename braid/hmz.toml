@@ -1,0 +1,11 @@
+format = "0"
+type = "flow"
+id = "braid"
+name = "Braid"
+description = "Dynamic parallel exploration and bounded joint synthesis from shared discoveries."
+url = "git+https://github.com/humanfia/flows#braid"
+
+[entries.braid]
+function = "__init__:braid"
+name = "Braid"
+description = "Expand and contract independent exploration tasks, then synthesize evidence-linked joint candidates using configurable workers and an optional evaluator."

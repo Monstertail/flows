@@ -1,12 +1,12 @@
 # Flame-Chasoid
 
-Flame-Chasoid, `flame_chasoid`, for hmz: Flame-Chase variants and the experimental Braid joint-exploration policy, packaged as entries of one flow.
+Flame-Chasoid, `flame_chasoid`, for hmz: Flame-Chase variants and a fixed Git PR pilot of Braid, packaged as entries of one flow.
 
 The Flame-Chase variants extend [Flame-Chase](https://humanfia.ai/flows/flame-chase),
-agents taking turns in fresh sessions over one workspace. Braid is a separate coordination
-policy that reuses the Git PR variant's isolated execution, reports and measured publication.
-It uses one worker model per lane; an optional reviewer audits joint-task proposals rather
-than taking alternating coding turns. They share one self-contained
+agents taking turns in fresh sessions over one workspace. The fixed Git PR Braid pilot
+reuses the variant's isolated execution, reports and measured publication. The general
+[Braid flow](../braid/README.md) is separate and supports an elastic worker population,
+model-agnostic bindings and optional writer rotation. The entries below share one self-contained
 [hmz](https://github.com/humanfia/humanize) package, `flame_chasoid`:
 
 | Flow | Ref | What it adds |
@@ -16,7 +16,7 @@ than taking alternating coding turns. They share one self-contained
 | Fixed-interrupt Flame-Chase | `flame_chasoid:fixed_interrupt` | Two agents alternating at accepted-experiment boundaries, counted by a trusted evaluator, then one blind final review. |
 | Parallel Flame-Chase (Git PR) | `flame_chasoid:parallel_git_pr` | Three lanes of alternating agents in clones of their own; a pull request reaches `main` only when a measurement shows it is better. |
 | Parallel Flame-Chase | `flame_chasoid:parallel` | Three report-driven lanes of alternating agents; only lane 1 writes your tree. |
-| Braid | `flame_chasoid:braid` | Three worker-led lanes can turn findings from multiple sources into a bounded joint experiment, then evaluate its complete candidate. |
+| Braid (Git PR pilot) | `flame_chasoid:braid` | Fixed-lane pilot of multi-source joint exploration using the existing receipt-backed publisher. See [standalone Braid](../braid/README.md) for elastic exploration. |
 
 A bare `flame_chasoid` is refused: name the variant. `flame_chasoid:parallel` is left out of
 the lists where you pick a flow, so only its Git PR variant is offered there; it runs by its
@@ -59,8 +59,7 @@ recurrence (永劫回归), and each time the Heirs take up the journey anew.
 A flame chase keeps that shape. Its agents take up the task in turn, each turn starts afresh
 with no memory of the last, and what one leaves in the workspace is where the next begins. The
 loop does not stop itself; the budget ends it. The Flame-Chase variants keep that execution
-pattern. Braid takes its own name from interweaving separate exploration threads; its location
-in this package is an implementation reuse choice, not a requirement to alternate models.
+pattern. The Braid Git PR pilot is packaged here for implementation reuse; the general [Braid flow](../braid/README.md) is independent of Flame-Chase and treats writer rotation as optional.
 
 ## Install
 
@@ -528,20 +527,18 @@ resumable, has it removed when it ends; what it wrote to your source stays.
 
 ### braid
 
-`flame_chasoid:braid` adds bounded joint exploration to the Git PR execution path. Three
-worker-led lanes exchange the usual reports; a background orchestrator can propose a
-joint experiment using findings from multiple lanes, optionally reviewed by a separate
-read-only agent. An idle worker claims it, produces a new complete candidate and returns
-to exploration. Other active lanes keep running, and the existing evaluator receipt still
-controls publication.
+[Braid](../braid/README.md) is a model-agnostic coordination policy for adaptive parallel
+exploration. Workers publish discoveries; the controller can schedule follow-up or joint
+tasks based on multiple exploration histories. Its standalone `braid` entry has configurable
+initial and maximum worker concurrency, optional planning and review, and optional
+writer rotation.
 
-Braid is an outer coordination policy. It is packaged here to reuse the self-contained
-Git PR runtime, not because it requires two different models to alternate as writers.
-Bind `orchestrator` and `worker_1` through `worker_3` to DeepSeek and, if desired, bind
-`reviewer` to Opus. This does not put Opus into the coding rotation.
-
-See [the Braid guide](_braid/README.md) for the development-checkout command, bounded
-parameters, resume behavior, tests and the current `CYCLES` evaluator limitation.
+`flame_chasoid:braid` is the earlier fixed-lane Git PR pilot, retained for comparison and
+compatibility. It reuses this package's existing report and receipt-backed publication
+path. Its three lanes and single active joint experiment are limitations of this adapter,
+not of the general Braid architecture. Models are selected at launch; no specific model
+or provider is required. See [the Git PR pilot guide](_braid/README.md) for its parameters,
+resume behavior and existing `CYCLES` evaluator contract.
 
 ## Maintainers
 

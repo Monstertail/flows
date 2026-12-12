@@ -2,7 +2,7 @@ format = "0"
 type = "flow"
 id = "flame_chasoid"
 name = "Flame-Chasoid"
-description = "Flame-Chase variants and Braid joint exploration, sharing isolated execution and evaluation."
+description = "Flame-Chase variants and the fixed Git PR Braid pilot."
 url = "git+https://github.com/humanfia/flows#flame_chasoid"
 
 [entries.agent_cleanup_ralph_loop]
@@ -32,5 +32,5 @@ description = "Three report-driven lanes of alternating actors, planned once by 
 
 [entries.braid]
 function = "__init__:braid"
-name = "Braid"
-description = "Three worker-led exploration lanes with bounded joint experiments, optional proposal review and measured publication."
+name = "Braid (Git PR pilot)"
+description = "Fixed-lane joint-exploration pilot using the receipt-backed Git PR runtime."
