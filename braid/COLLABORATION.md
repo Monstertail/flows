@@ -159,6 +159,94 @@ findings and scoped queries, rather than broadcasting the entire history to ever
 
 ## Staged work and acceptance criteria
 
+### Reuse before adding infrastructure
+
+Reuse public HMZ facilities directly. Where an existing flow already has the required
+behavior, first identify a narrow reusable contract and preserve its existing tests.
+An implementation under another independently shipped flow's private modules is not
+automatically a stable SDK primitive.
+
+| Existing facility | Braid's reuse boundary |
+| --- | --- |
+| `load`, declared roles, agent sessions and structured outputs | Policies and executors remain normal HMZ subflows. |
+| `FlowContext.state`, budgets, permissions and environment derivation | Reuse persistence and execution services; Braid specifies task and decision transitions. |
+| HMZ environment pools and GPU resource declarations | Use explicit pool bindings for future benchmark adapters, rather than invent another cluster allocator. |
+| PFC JSONL delivery, bounded batches and durable cursors | Consider extracting task-addressed report delivery; do not rebuild equivalent transport around a new database. |
+| PFC receipt verification and protected Git publication | Consider extracting a bounded evaluation/publication adapter; the smaller standalone Braid adapter does not claim the same guarantees. |
+| PFC facts, knowledge search and experiment records | Inspect and reuse compatible storage/query behavior before implementing scoped discovery retrieval. These are private flow components, and the public Lite entry disables the optional knowledge/experiment modes. |
+
+PFC's report cursor advances when the receiving lane successfully records its next report.
+That is a delivery/recovery property, not evidence that a model understood or adopted
+every delivered finding. Distinguish delivery, explicit citation, experimental use and
+measured value when evaluating a new collaboration mechanism.
+
+The additional Braid semantics are evidence-linked proposal admission, independent
+parent/child lifecycles, separate durable decisions, and replaceable policy/executor
+contracts. `Expand` and `Synthesize` are flow-level operations over these records; they
+do not need new global HMZ SDK commands merely to deserve names.
+
+An extracted report adapter should retain redelivery-before-ack, cursor recovery,
+partial/malformed record handling and bounded batch behavior. An extracted receipt
+adapter should retain exact candidate identity, evaluator-contract checks, log integrity
+and idempotent publication. Tests for Braid-specific semantics should additionally cover
+nonwinning sources, parent/child coexistence, final-batch review and policy failure after
+result persistence. Reuse and novelty both need explicit behavior tests.
+
+### A model can decide; the runtime commits
+
+Policy judgments and high-level orchestration can both use an LLM. They need not be two
+separate models. The deterministic controller remains responsible for validating and
+committing transitions, reserving resources, charging attempts and rejecting stale results.
+In this version, `Decision` proposes new experiments; it does not grant arbitrary task
+cancellation, reprioritization or resource-limit changes.
+
+An operating-system analogy is more precise than assigning one agent the role of a CPU:
+the policy chooses scheduling/search strategy, the controller implements lifecycle
+mechanisms, and executors run as independent processes. Shared discoveries are explicit
+versioned objects, not an automatically coherent shared context. This analogy explains
+responsibilities; it is not a claim that LLM workers are deterministic execution units.
+
+### Dynamic exploration must earn its cost
+
+Separate local adaptation, asynchronous scheduling, effort allocation and task-boundary
+revision. A worker can adapt strongly inside a fixed assignment. A ready queue can keep
+workers occupied without a model replanning anything. Creating more task records does
+not by itself enlarge the useful search space.
+
+Outer revision is plausible when evidence contradicts a shared assumption, exposes a
+cross-task dependency, leaves a useful question without an owner, or reveals an obsolete
+assignment. Keep it optional when tasks are separable and the initial scope remains useful.
+Event-triggered proposals with a bounded cost are a reasonable starting point; consulting
+an expensive coordinator after every step needs its own justification.
+
+The earlier [Round 2 kernel case study](https://jinweiyao.me/blog/parallel-kernel-agents/)
+already had adaptive workers and an architect integrating cross-component findings.
+Preserve that strength in the baseline. Do not prohibit fixed-plan
+workers from testing joint ideas just to manufacture an advantage for dynamic tasks.
+
+| Comparison arm | Local adaptation and shared evidence | Adaptive effort | Revised task boundaries |
+| --- | --- | --- | --- |
+| Strong fixed plan with integration | Yes | No | No |
+| Fixed tasks with adaptive allocation | Yes | Yes | No |
+| Revisable tasks | Yes | Yes | Yes |
+| Broad fixed tasks with integration | Yes | Yes | No |
+
+The second versus first arm tests allocation; the third versus second tests boundary
+revision; the third versus fourth tests whether broad initial scopes already suffice.
+These are proposed experiment arms, not implemented allocation modes in this branch.
+Current Braid can add follow-up and synthesis tasks, but has no general priority,
+cancellation or existing-task rewrite API.
+
+A controlled preliminary test can use enumerable objectives with either separable terms
+or hidden pairwise interactions. Every arm must be allowed to evaluate joint candidates
+and receive the same evidence. Compare under a common evaluation budget and spending cap,
+and report wall time separately. A toy result tests a mechanism, not GPU performance.
+If adaptive allocation or broad fixed tasks match explicit restructuring, prefer the
+simpler mechanism. More messages, larger task graphs and stronger supervisor models are
+not substitutes for this comparison.
+
+### Implementation sequence
+
 1. **Policy and executor contracts — implemented in this branch.** Preserve worker-only
    behavior; accept Python/model policies and compatible executor flows. Check malformed
    results, bounded retries, stale sources, duplicate decisions, cancellation and resume.
