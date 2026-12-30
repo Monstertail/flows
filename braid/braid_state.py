@@ -5,9 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+from collections import Counter
+from itertools import islice
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    PrivateAttr,
+    model_validator,
+)
 
 
 class Record(BaseModel):
@@ -25,6 +35,9 @@ class Limits(Record):
     max_turns_per_task: int = Field(default=3, ge=1)
     max_total_tasks: int | None = Field(default=None, ge=1)
     rotation: Literal["none", "alternate"] = "none"
+    peer_scope: Literal["off", "group", "global"] = "group"
+    peer_inbox_limit: int = Field(default=8, ge=1, le=32)
+    max_peer_messages_per_turn: int = Field(default=8, ge=1, le=16)
 
     @model_validator(mode="after")
     def valid_capacity(self) -> Limits:
@@ -53,11 +66,37 @@ class InitialPlan(Record):
     objectives: list[str] = Field(min_length=1)
 
 
+class PeerMessage(Record):
+    """A short note addressed to one durable task, independent of session/model."""
+
+    to_task: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=512)
+    reply_to: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def nonblank(self) -> PeerMessage:
+        if not self.text.strip():
+            raise ValueError("blank peer message")
+        return self
+
+
+class PeerDelivery(PeerMessage):
+    id: str
+    from_task: str
+    # A live sender can fail before it publishes. This is a lease, not evidence.
+    from_attempt: str
+    acknowledged_by: str | None = None
+    expired: bool = False
+
+
 class TurnReport(Record):
     status: Literal["continue", "complete", "blocked"]
     summary: str = Field(min_length=1, max_length=8000)
     findings: list[str] = Field(default_factory=list, max_length=20)
     proposals: list[Proposal] = Field(default_factory=list, max_length=16)
+    messages: list[PeerMessage] = Field(
+        default_factory=list, max_length=16, exclude_if=lambda notes: not notes
+    )
     # Reported conditions and attributions, not evaluator-certified facts.
     scope: dict[str, str] = Field(default_factory=dict, max_length=16)
     tags: list[str] = Field(default_factory=list, max_length=16)
@@ -149,6 +188,8 @@ class ContextRecord(Record):
 class GroupRecord(Record):
     id: str
     objective: str | None = None
+    component: str = "default"
+    first_writer: Literal["worker", "alternate"] = "worker"
     # Charged at reservation, including failed and interrupted attempts.
     turns: int = Field(default=0, ge=0)
 
@@ -192,6 +233,7 @@ class PolicyInput(Record):
     best: Receipt | None = None
     direction: Literal["minimize", "maximize"] = "maximize"
     catalog_path: str
+    dashboard_path: str = ""
     shared_context: dict[str, JsonValue] = Field(default_factory=dict)
     catalog_command: str = ""
     prompt_max_bytes: int = Field(default=65536, ge=8192)
@@ -216,7 +258,12 @@ class SearchState(Record):
     decision_attempts: dict[str, int] = Field(default_factory=dict)
     context_records: dict[str, ContextRecord] = Field(default_factory=dict)
     delivered: dict[str, list[str]] = Field(default_factory=dict)
+    peer_messages: dict[str, PeerDelivery] = Field(default_factory=dict)
+    peer_offers: dict[str, list[str]] = Field(default_factory=dict)
     events: list[dict[str, str | int]] = Field(default_factory=list)
+    # Indexes rebuilt on restore. Polling a short inbox need not scan run history.
+    _inboxes: dict[str, list[str]] = PrivateAttr(default_factory=dict)
+    _sent: Counter[str] = PrivateAttr(default_factory=Counter)
 
     @model_validator(mode="after")
     def restore_groups(self) -> SearchState:
@@ -252,6 +299,8 @@ class SearchState(Record):
             task = self.tasks.get(discovery.task_id)
             if task is None or discovery.origin_group_id != task.group_id:
                 raise ValueError("discovery origin does not match its task group")
+            if discovery.report.messages:
+                raise ValueError("peer messages cannot be published in a discovery")
         for sources in self.imports.values():
             if len(set(sources)) != len(sources) or any(
                 source not in self.reports for source in sources
@@ -259,8 +308,198 @@ class SearchState(Record):
                 raise ValueError("unknown or duplicate imported report")
         return self
 
+    @model_validator(mode="after")
+    def restore_peers(self) -> SearchState:
+        """Rebuild bounded routing indexes and verify durable delivery records."""
+        self._inboxes.clear()
+        self._sent.clear()
+        for ident, note in self.peer_messages.items():
+            source, target = (
+                self.tasks.get(note.from_task),
+                self.tasks.get(note.to_task),
+            )
+            if (
+                source is None
+                or target is None
+                or ident != note.id
+                or not self._peer_visible(source, target)
+                or self._peer_attempt_owner(note.from_attempt) != source.id
+            ):
+                raise ValueError("invalid peer delivery")
+            if note.acknowledged_by is not None and (
+                note.expired
+                or note.acknowledged_by not in self.reports
+                or ident not in self.peer_offers.get(note.acknowledged_by, [])
+            ):
+                raise ValueError("invalid peer acknowledgement")
+            if note.reply_to is not None:
+                parent = self.peer_messages.get(note.reply_to)
+                if parent is None or (parent.to_task, parent.from_task) != (
+                    note.from_task,
+                    note.to_task,
+                ):
+                    raise ValueError("invalid peer reply")
+            self._index_peer(note)
+            if (
+                self._sent[note.from_attempt] > self.limits.max_peer_messages_per_turn
+                or len(self._inboxes.get(note.to_task, []))
+                > self.limits.peer_inbox_limit
+            ):
+                raise ValueError("peer delivery exceeds configured limits")
+        for attempt, offered in self.peer_offers.items():
+            recipient = self._peer_attempt_owner(attempt)
+            task = self.tasks[recipient]
+            active = task.status == "running" and attempt == f"{task.id}:{task.turns}"
+            if len(set(offered)) != len(offered) or any(
+                ident not in self.peer_messages
+                or recipient != self.peer_messages[ident].to_task
+                or (active and ident not in self._inboxes.get(recipient, []))
+                or (
+                    attempt in self.reports
+                    and self.peer_messages[ident].acknowledged_by != attempt
+                )
+                for ident in offered
+            ):
+                raise ValueError("invalid peer offer")
+        return self
+
+    def _peer_attempt_owner(self, attempt: str) -> str:
+        owner, _, generation = attempt.rpartition(":")
+        if (
+            owner not in self.tasks
+            or not re.fullmatch("[1-9][0-9]*", generation)
+            or not (1 <= int(generation) <= self.tasks[owner].turns)
+        ):
+            raise ValueError("invalid peer attempt")
+        return owner
+
+    def _index_peer(self, note: PeerDelivery) -> None:
+        self._sent[note.from_attempt] += 1
+        if not note.expired and note.acknowledged_by is None:
+            self._inboxes.setdefault(note.to_task, []).append(note.id)
+
     def event(self, kind: str, **fields: str | int) -> None:
         self.events.append({"kind": kind, **fields})
+
+    def public_catalog(self) -> dict[str, JsonValue]:
+        """Global policy/operator catalog. Only HMZ state retains private mail."""
+        return self.model_dump(mode="json", exclude={"peer_messages", "peer_offers"})
+
+    def _peer_visible(self, source: Task, target: Task) -> bool:
+        return source.id != target.id and (
+            self.limits.peer_scope == "global"
+            or (
+                self.limits.peer_scope == "group" and source.group_id == target.group_id
+            )
+        )
+
+    def peer_directory(self, task_id: str, *, offset: int = 0) -> list[dict[str, str]]:
+        """Expose routable addresses without importing peer reports or objectives."""
+        source = self.tasks[task_id]
+        addresses = (
+            {"task_id": task.id, "group_id": task.group_id, "status": task.status}
+            for task in self.tasks.values()
+            if task.status in ("running", "ready", "paused")
+            and self._peer_visible(source, task)
+        )
+        return list(islice(addresses, offset, offset + 128))
+
+    def send_peer(
+        self, task_id: str, generation: int, client_id: str, message: PeerMessage
+    ) -> str:
+        """The controller supplies the lease. One live send can be retried safely."""
+        source = self._check_lease(task_id, generation)
+        try:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id):
+                raise ValueError("invalid peer client ID")
+            return self._route_peer(source, "live:" + client_id, message)
+        except ValueError as why:
+            self.event(
+                "peer_rejected", sender=f"{task_id}:{generation}", reason=str(why)
+            )
+            raise
+
+    def _route_peer(self, source: Task, nonce: str, message: PeerMessage) -> str:
+        attempt = f"{source.id}:{source.turns}"
+        ident = (
+            "msg-"
+            + hashlib.sha256(f"{self.run_id}:{attempt}:{nonce}".encode()).hexdigest()
+        )
+        previous = self.peer_messages.get(ident)
+        if previous is not None:
+            if (previous.to_task, previous.text, previous.reply_to) != (
+                message.to_task,
+                message.text,
+                message.reply_to,
+            ):
+                raise ValueError("peer client ID reused for a different message")
+            return ident
+        target = self.tasks.get(message.to_task)
+        if target is None or not self._peer_visible(source, target):
+            raise ValueError("unknown or disallowed peer")
+        if target.status not in ("running", "ready", "paused"):
+            raise ValueError("peer task is closed")
+        if message.reply_to is not None:
+            parent = self.peer_messages.get(message.reply_to)
+            if (
+                parent is None
+                or parent.from_task != target.id
+                or parent.to_task != source.id
+                or parent.expired
+                or (
+                    parent.acknowledged_by is None
+                    and parent.id not in self.peer_offers.get(attempt, [])
+                )
+            ):
+                raise ValueError("reply must address a received peer message")
+        if self._sent[attempt] >= self.limits.max_peer_messages_per_turn:
+            raise ValueError("peer send budget exhausted")
+        if len(self._inboxes.get(target.id, [])) >= self.limits.peer_inbox_limit:
+            raise ValueError("peer inbox full")
+        try:
+            self.peer_messages[ident] = PeerDelivery(
+                id=ident,
+                from_task=source.id,
+                from_attempt=attempt,
+                to_task=target.id,
+                text=message.text,
+                reply_to=message.reply_to,
+            )
+        except ValueError as why:
+            # Validation errors can include raw input. Keep diagnostics shareable.
+            raise ValueError("invalid peer message") from why
+        self._index_peer(self.peer_messages[ident])
+        self.event("peer_queued", message=ident, sender=attempt, task=target.id)
+        return ident
+
+    def peer_inbox(self, task_id: str, generation: int) -> list[dict[str, str | None]]:
+        """Preview the bounded inbox without consuming or offering anything."""
+        self._check_lease(task_id, generation)
+        return [
+            self.peer_messages[ident].model_dump(
+                mode="json", exclude={"acknowledged_by", "expired"}
+            )
+            for ident in self._inboxes.get(task_id, [])
+        ]
+
+    def offer_peers(self, task_id: str, generation: int, ids: list[str]) -> bool:
+        """Record exact IDs returned at dispatch or by a live poll, idempotently."""
+        self._check_lease(task_id, generation)
+        if not set(ids).issubset(self._inboxes.get(task_id, [])):
+            raise ValueError("invalid peer message offer")
+        attempt = f"{task_id}:{generation}"
+        prior = self.peer_offers.get(attempt, [])
+        offered = list(dict.fromkeys([*prior, *ids]))
+        if offered == prior:
+            return False
+        self.peer_offers[attempt] = offered
+        self.event("peer_offered", attempt=attempt, count=len(offered))
+        return True
+
+    def _expire_peers(self, task: Task) -> None:
+        for ident in self._inboxes.pop(task.id, []):
+            self.peer_messages[ident].expired = True
+            self.event("peer_expired", task=task.id, message=ident)
 
     @staticmethod
     def _task_key(
@@ -429,6 +668,7 @@ class SearchState(Record):
                 task.status = "expired"
                 task.pause_requested = False
                 self.event("task_expired", task=task_id, reason="turn budget")
+                self._expire_peers(task)
                 continue
             if task.pause_requested:
                 task.status = "paused"
@@ -459,6 +699,7 @@ class SearchState(Record):
         ):
             task.status = "expired"
             task.pause_requested = False
+            self._expire_peers(task)
         elif task.pause_requested:
             task.status = "paused"
         else:
@@ -486,6 +727,7 @@ class SearchState(Record):
         else:
             task.status = "blocked"
             task.pause_requested = False
+            self._expire_peers(task)
         self.event(
             "turn_failed", task=task_id, generation=generation, reason=reason[:1000]
         )
@@ -715,6 +957,16 @@ class SearchState(Record):
         discovery = discovery.model_copy(deep=True)
         discovery.origin_group_id = task.group_id
         discovery.references = {}
+        # Reports are shareable. Route notes separately and never publish payloads,
+        # even if an intended recipient has already finished or is out of scope.
+        for index, note in enumerate(discovery.report.messages):
+            try:
+                self._route_peer(task, f"report:{index}", note)
+            except ValueError as why:
+                self.event(
+                    "peer_rejected", sender=discovery.id, index=index, reason=str(why)
+                )
+        discovery.report.messages = []
         visible = set(self.visible_report_ids(task.group_id))
         for relation in ("used_sources", "supersedes", "contradicts"):
             known = []
@@ -730,6 +982,14 @@ class SearchState(Record):
                     )
             discovery.references[relation] = known
         self.reports[discovery.id] = discovery
+        if offered := self.peer_offers.get(discovery.id):
+            inbox = self._inboxes[task.id]
+            for ident in offered:
+                inbox.remove(ident)
+                self.peer_messages[ident].acknowledged_by = discovery.id
+                self.event("peer_acknowledged", message=ident, attempt=discovery.id)
+            if not inbox:
+                del self._inboxes[task.id]
         if context is not None:
             # A noncontiguous relevance selection must never consume skipped IDs.
             acknowledged = dict.fromkeys(self.delivered.get(task.id, []))
@@ -751,6 +1011,7 @@ class SearchState(Record):
         else:
             task.status = discovery.report.status
             task.pause_requested = False
+            self._expire_peers(task)
         self.pending_decisions.append(discovery.id)
         self.event(
             "turn_finished", task=task.id, generation=task.turns, status=task.status
@@ -777,6 +1038,7 @@ class SearchState(Record):
         record: DecisionRecord,
         *,
         global_policy: bool = False,
+        observed_tasks: dict[str, Task] | None = None,
     ) -> bool:
         """Admit a final, reviewed proposal batch once, without changing its sources."""
         if report_id in self.decisions:
@@ -785,6 +1047,27 @@ class SearchState(Record):
             raise ValueError("decision requires a pending published report")
         record = record.model_copy(deep=True)
         discovery = self.reports[report_id]
+        # An asynchronous policy can finish after workers advance. Validate all
+        # controls against the same pre-application snapshot, so a single decision
+        # can still resume and then prioritize a task. Preserve the original record.
+        controls = record.decision
+        if observed_tasks is not None:
+            applicable: dict[str, list[str]] = {}
+            for action in ("pause", "resume", "prioritize"):
+                applicable[action] = []
+                for task_id in dict.fromkeys(getattr(controls, action)):
+                    observed = observed_tasks.get(task_id)
+                    if observed is not None and observed == self.tasks.get(task_id):
+                        applicable[action].append(task_id)
+                    else:
+                        self.event(
+                            "control_not_applied",
+                            report=report_id,
+                            task=task_id,
+                            action=action,
+                            reason="stale task snapshot",
+                        )
+            controls = controls.model_copy(update=applicable)
         for share in record.decision.shares:
             try:
                 self._share(share, discovery, global_policy=global_policy)
@@ -795,7 +1078,7 @@ class SearchState(Record):
                     group=share.group_id,
                     reason=str(why),
                 )
-        self._control_tasks(record.decision, discovery, global_policy=global_policy)
+        self._control_tasks(controls, discovery, global_policy=global_policy)
         proposals = record.decision.proposals[: self.limits.max_new_tasks_per_turn]
         for i, proposal in enumerate(proposals):
             if (
@@ -815,9 +1098,7 @@ class SearchState(Record):
                 self.event(
                     "proposal_not_admitted", report=discovery.id, reason=str(why)
                 )
-        self._prioritize(
-            record.decision.prioritize, discovery, global_policy=global_policy
-        )
+        self._prioritize(controls.prioritize, discovery, global_policy=global_policy)
         self.decisions[report_id] = record
         self.pending_decisions.remove(report_id)
         if record.error is not None:

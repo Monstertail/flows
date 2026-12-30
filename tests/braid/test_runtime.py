@@ -89,6 +89,7 @@ async def run_braid(
     agents: dict | None = None,
     params: dict | None = None,
     journal: Path | None = None,
+    resume: bool = False,
 ) -> dict:
     workspace = local_env(source)
     config = {
@@ -109,6 +110,7 @@ async def run_braid(
             params=config,
             local=workspace,
             journal=journal,
+            resume=resume,
         )
     finally:
         await workspace.close()
@@ -300,8 +302,9 @@ async def test_policy_failure_retains_discovery_and_does_not_repeat_worker(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_coordinator", [False, True])
 async def test_policy_budget_exhaustion_drains_another_active_worker_receipt(
-    source: Path, tmp_path: Path
+    source: Path, tmp_path: Path, async_coordinator: bool
 ):
     policy_started = asyncio.Event()
 
@@ -331,6 +334,7 @@ async def test_policy_budget_exhaustion_drains_another_active_worker_receipt(
             count=2,
             agents={"coordinator": FakeAgentDriver(reply=exhausted)},
             params={
+                "async_coordinator": async_coordinator,
                 "policy_flow": ":model_policy",
                 "policy_params": {"mode": "global"},
             },
@@ -346,6 +350,27 @@ async def test_policy_budget_exhaustion_drains_another_active_worker_receipt(
     assert set(state["pending_decisions"]) == {"task-1:1", "task-2:1"}
     assert len(actor.prompts) == 2
     assert all(task["turns"] == 1 for task in state["tasks"].values())
+
+    def finish(prompt, *, output_schema, **_):
+        return output_schema(reason="No additional work")
+
+    restored = await run_braid(
+        source,
+        actor,
+        count=2,
+        agents={"coordinator": FakeAgentDriver(reply=finish)},
+        params={
+            "async_coordinator": async_coordinator,
+            "policy_flow": ":model_policy",
+            "policy_params": {"mode": "global"},
+        },
+        journal=journal,
+        resume=True,
+    )
+    assert len(actor.prompts) == 2
+    assert restored["pending_decisions"] == []
+    assert restored["decision_attempts"] == {"task-1:1": 2, "task-2:1": 1}
+    assert all(d["error"] is None for d in restored["decisions"].values())
 
 
 @pytest.mark.asyncio

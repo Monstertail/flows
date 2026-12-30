@@ -122,10 +122,30 @@ The [sharing contract](SHARING.md) gives the JSON and query examples.
 
 The runtime persists a discovery before making its decision call. Pending decisions,
 precharged retry attempts and idempotent application make interruption recovery explicit.
-Policy calls are currently processed serially by the scheduler; background policy
-execution is not implemented. HMZ already supports
-[subflow composition](https://humanfia.ai/humanize/builder/calling-flows); the adapter defines the
-additional contract Braid requires rather than replacing that facility.
+By default the scheduler applies a decision before dispatching a new batch. With
+`async_coordinator=true`, one background policy/review pipeline uses a detached
+snapshot while the scheduler continues to publish receipts and dispatch ready work.
+On return, the controller checks task controls against their original snapshots
+and admits proposals against current capacity and source visibility. Pending
+decisions keep the run alive. The optional `selective` trigger lets ordinary
+worker proposals take the group-local path while global coordination is busy.
+Both paths use HMZ [subflow composition](https://humanfia.ai/humanize/builder/calling-flows).
+
+### Choosing who should see an update
+
+One run-wide record supports several read patterns. A human can drill down in the
+HTML dashboard, a coordinator can compare component and group summaries, and a
+worker can inspect a scoped group board. Components are display labels. Sharing
+one label grants no access to another group's reports. Workers can send short
+unicast hints directly without invoking the coordinator. To reuse a cross-group
+result as evidence, the controller still imports the exact report ID.
+
+For example, 100 workers each broadcasting one update to all others would imply
+9,900 recipient deliveries. Twenty groups of five would imply 400 local deliveries
+under the same broadcast assumption. A dashboard has no inherent broadcast cost.
+The cost depends on how often workers read it and how much enters their prompts.
+Measure bytes read, duplicate experiments and time to the first validated target
+when comparing a single group, scoped views and directed messages.
 
 ## Shared information: protocol first, storage second
 
@@ -270,10 +290,13 @@ not substitutes for this comparison.
 3. **Group scheduling — implemented.** Round-robin initial assignment, group/global concurrency
    and attempt limits, ready-task priority, pause and resume. Default single-group parameters
    preserve existing saved-run contracts.
-4. **Scheduling and adapters — next.** Decouple slow policy calls from dispatch and add
-   resource-aware executors where a task needs them. AND/OR proof obligations would need
+4. **Team coordination — implemented.** Per-group writer selection, optional synthesis
+   specialization, hierarchical dashboards, directed messages and opt-in asynchronous
+   policy calls share the same task IDs and controller.
+5. **Adapters — next.** Add resource-aware executors where a task needs them.
+   AND/OR proof obligations would need
    their own dependency contract; provenance alone does not imply it.
-5. **Case studies and ablations — next.** Compare independent sampling, report sharing,
+6. **Case studies and ablations — next.** Compare independent sampling, report sharing,
    adaptive allocation and joint experiments with fixed worker, evaluator and workload budgets.
    Test one-worker groups before increasing within-group concurrency.
 

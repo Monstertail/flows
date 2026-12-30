@@ -71,8 +71,7 @@ policy_params={"mode":"global"}
 report_context=12
 context_max_bytes=24576
 policy_context_bytes=65536
-context_scope.hardware=MI355X
-context_scope.workload=throughput
+context_scope={"hardware":"MI355X","workload":"throughput"}
 evaluation_parallelism=1
 ```
 
@@ -83,6 +82,12 @@ decisions rather than permanently naming groups after model components. For exam
 one group may test producer layout, another consumer tiling, and another the shared
 schedule. A controller can import an exact report into another group so an existing
 task can use it, or propose a joint experiment with those sources.
+
+For a second run with the same task and budget, set `async_coordinator=true`.
+Compare the time workers spend waiting for new assignments and the number of
+outstanding decisions at the end. Set `peer_scope=off` for a no-messaging
+control. With one worker per group, live group messaging has no concurrent
+recipient. To test live messages within a group, allow two workers there.
 
 To give each group more parallel capacity, increase `initial_workers`, `max_workers`
 and `max_workers_per_group`; the same sharing and decision contract applies. Initial

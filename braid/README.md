@@ -11,7 +11,8 @@ in groups, publish discoveries, and propose follow-up or joint experiments. Memb
 share reports directly. A controller imports selected discoveries across groups and schedules
 both existing tasks and new experiments within the run's limits.
 
-The worker, planner, coordinator and reviewer are configurable model bindings. A Python policy
+Use one model for the whole team or specialize by group and role. Workers can send a
+short hint to one task, and a read-only coordinator can run in the background. A Python policy
 or model-backed policy can choose what to explore next; a compatible HMZ executor subflow can
 run an attempt. The current artifact adapter works on Git artifacts and supports an independent,
 task-specific evaluator.
@@ -59,6 +60,47 @@ one concurrent worker or several; it does not require another leader agent or ne
 The group limit and global limit both apply at dispatch. `None` removes that additional limit;
 outer HMZ budgets, task limits and evaluator concurrency still apply. Group visibility is a
 **collaboration boundary, not OS security isolation**: worktrees share Git objects and the machine.
+
+### One state, different views
+
+The run prints the path to `dashboard.html` in HMZ scratch space. Open it locally
+and refresh to inspect a new snapshot. Expand a group, then a task, to see report
+IDs, summaries, candidate commits and scores. There is no dashboard server.
+
+| Reader | Default view | Detail available on demand |
+| --- | --- | --- |
+| Operator | `dashboard.html` | Run → component → group → task history |
+| Coordinator | `dashboard.json` via `PolicyInput.dashboard_path` | Group counts, latest IDs and valid scores, then exact reports via the global catalog |
+| Worker | `dashboard-group-N.json` via `GROUP DASHBOARD` | Local tasks, latest results and explicit imports, then the scoped catalog |
+
+`components` maps group IDs to display names. Groups with the same name share a
+rollup. Each group still controls its own evidence. An unlisted group appears under
+`default`. Local best scores use valid receipts from local candidates. The run best
+also considers the measured baseline.
+
+For a small team working on the same question, keep `group_count=1`. Reading every
+update across a large team costs context, encourages workers to repeat an early
+winner and can mix measurements made under different conditions. Group views keep
+the common source of truth while limiting what workers need to read. Use an
+explicit import when another group's finding should become citable evidence.
+
+### Directed messages
+
+Address a **task ID** so the recipient can change models between turns. Shell-capable
+built-in workers get an HMZ `braid-peer` command to list peers, send one hint or
+poll their inbox mid-turn. All workers and custom executors can also return
+`TurnReport.messages`. The next receiving attempt gets a bounded `PEER INBOX`.
+For example, a worker can return this field alongside its status and summary.
+
+```json
+{"messages":[{"to_task":"task-2","text":"Check the stride on the transposed input before retuning."}]}
+```
+
+The default scope is one group. Set `peer_scope=global` for cross-group unicast or
+`off` to disable messaging. A hint grants no catalog access and never promotes a
+candidate. Messages are separate from public reports, dashboards and the returned
+catalog. The [delivery protocol](SHARING.md#directed-task-messages) explains live
+commands, limits, retry behavior and the trust boundary.
 
 ## Search primitives
 
@@ -144,8 +186,8 @@ compatibility or automatic permission expansion.
 | --- | --- |
 | No `policy_flow` | Admit worker-proposed exploration or synthesis within the worker's group. No automatic cross-group imports. |
 | A Python flow | Select proposals, cross-group imports and task controls from the global snapshot. |
-| `policy_flow=:model_policy`, `policy_params.mode=global` | A read-only coordinator chooses proposals, imports, priorities, pauses and resumes. |
-| `policy_flow=:model_policy`, `policy_params.mode=hybrid` | Retain a share of local exploration; the coordinator can add synthesis, imports and task controls. Refill unused proposal slots with local work. |
+| `policy_flow=:model_policy`, `policy_params={"mode":"global"}` | A read-only coordinator chooses proposals, imports, priorities, pauses and resumes. |
+| `policy_flow=:model_policy`, `policy_params={"mode":"hybrid"}` | Retain a share of local exploration; the coordinator can add synthesis, imports and task controls. Refill unused proposal slots with local work. |
 
 The model policy defaults to `hybrid`. It can share evidence or adjust ongoing tasks even when
 it proposes no new experiment. With a single proposal slot it may choose synthesis; if it
@@ -155,12 +197,12 @@ abstains, local work is retained.
 
 ```sh
 # Add to a Braid run to use the included model policy:
-# -p policy_flow=:model_policy -p policy_params.mode=hybrid
+# -p policy_flow=:model_policy -p 'policy_params={"mode":"hybrid"}'
 # Optionally bind -a coordinator=your-harness/your-model
 
 # Or use the included pure Python rules example:
 # -p policy_flow=/absolute/path/to/flows/braid/examples/rules_policy:rules_policy
-# -p policy_params.max_pending=8 -p policy_params.allow_synthesis=false
+# -p 'policy_params={"max_pending":8,"allow_synthesis":false}'
 ```
 
 The [rules example](examples/rules_policy/__init__.py) uses ordinary Python. Both Python and
@@ -179,7 +221,7 @@ model-backed policies receive `PolicyInput` and return the same `Decision`:
 
 Use task/report IDs present in the supplied snapshot. `PolicyInput` includes the task frontier,
 groups, imports, charged group attempts, incumbent, limits, selected reports, bounded
-`shared_context` and the global catalog command. The optional `Proposal.group_id` selects an
+`shared_context`, `dashboard_path` and the global catalog command. The optional `Proposal.group_id` selects an
 existing destination group; if omitted, it uses the triggering task's group.
 
 Decision application follows this order:
@@ -215,8 +257,24 @@ budget when absent. A `BudgetExceeded` from either currently stops new dispatch 
 pipelines; it is not automatically treated as a successful child result. An adapter that uses
 budget exhaustion as its normal stopping rule should handle that rule and return its report.
 
-Policies currently run serially at completed-result boundaries: existing workers keep running,
-but a slow policy delays new dispatch. The executor is **restarted as a new charged attempt**
+### Background coordination
+
+By default, the scheduler waits for each decision before refilling open slots.
+Set `async_coordinator=true` to let ready work and continuations start while one
+policy/review call chain runs on a detached snapshot. The Python controller remains
+the only scheduler. It rechecks capacity, sources and imports on return. It skips
+pause, resume and priority changes for tasks that advanced since the snapshot and
+records `control_not_applied`. Decisions remain pending until applied, including
+when the workers have finished. The live dashboard may be newer than the snapshot.
+
+With a configured policy, `coordinator_trigger=selective` calls it for a blocked
+report, an explicit `escalate` tag, a reported contradiction or a synthesis proposal.
+Other reports use the group-local worker policy and can expand immediately. Use
+`always` when every proposal needs global selection. Binding a coordinator alone
+does not enable a policy. Async mode overlaps calls with useful work, but a long
+queue of decisions can still extend the end of the run.
+
+The executor is **restarted as a new charged attempt**
 after interruption; arbitrary child-state resume is not implemented. `max_workers` bounds outer
 pipelines, not additional agents spawned inside a custom executor. Pin external flow references
 to a Git revision for reproducibility; mutable local policy code is not content-fingerprinted.
@@ -261,7 +319,7 @@ Lean is not required.
 
 Flame Chase specifies **how** agents take turns within a task. Braid specifies **what** to explore
 next and when findings should motivate a new joint task. In this implementation, `rotation=none`
-uses one worker role with fresh sessions per turn. `rotation=alternate` alternates the `worker`
+keeps the selected writer role across fresh sessions. `rotation=alternate` alternates the `worker`
 and `alternate` bindings on successive turns of the same task. It is a Flame-Chase-style
 execution option, not a call to the existing unbounded Flame Chase flow. The same model can fill
 both bindings. Review is independent of rotation.
@@ -284,11 +342,16 @@ exposed as a bounded subflow; this implementation does not claim parity with PFC
 | `worker` | Yes | Runs independently spawned exploration or synthesis sessions. |
 | `planner` | No | Generates the initial complementary objectives; defaults to the worker narrowed to read-only. |
 | `reviewer` | No | Reviews synthesis proposals in a read-only turn; does not determine scores or write candidates. |
-| `alternate` | Only for `rotation=alternate` | Alternates as a writer within a task. |
+| `alternate` | When selected by `group_workers` or rotation | Starts selected groups or alternates within a task. |
+| `synthesis_worker` | No | Writes every synthesis attempt when bound, overriding group selection and rotation. |
 | `coordinator` | No | Read-only model consulted by a configured policy; defaults to the worker narrowed to read-only. |
 
-All bindings are runtime configuration. For example, a cheap coding model can fill `worker`
-and a stronger model can fill `reviewer`; a homogeneous team or no reviewer is equally valid.
+Bind only `worker` for a homogeneous team. The planner and built-in model policy
+can reuse it read-only. Review is optional. For a mixed team, `group_workers`
+chooses the first writer for each group. With rotation enabled the other writer
+takes even attempts. A text-only LiteLLM session can reason over its prompt and
+exchange report messages. Code changes and mid-turn commands require a shell-capable
+worker or a suitable executor.
 
 ## Run from a development checkout
 
@@ -313,6 +376,34 @@ Omit the reviewer binding for an all-worker run. To use alternating writers, bin
 and set `rotation=alternate`. In SDK calls, `Params(max_workers=None)` removes the Braid
 concurrency cap; use your HMZ CLI's JSON null representation if setting it on the command line.
 
+### Mixed team with four groups and two components
+
+Run this from a clean task repository with a `TASK.md` and replace the three
+model identifiers. Each group can run two workers. The fourth group starts on
+the alternate binding, and joint experiments use the stronger writer.
+
+```sh
+BRAID_FLOW=/absolute/path/to/flows/braid
+WORKER=your-harness/fast-model
+OTHER=your-harness/second-model
+STRONG=your-harness/strong-model
+
+hmz exec -f "$BRAID_FLOW:braid" \
+  -a worker="$WORKER" -a alternate="$OTHER" \
+  -a synthesis_worker="$STRONG" -a coordinator="$STRONG" \
+  -p initial_workers=8 -p group_count=4 \
+  -p max_workers=8 -p max_workers_per_group=2 \
+  -p 'components={"group-1":"packing","group-2":"packing","group-3":"compute","group-4":"compute"}' \
+  -p 'group_workers={"group-4":"alternate"}' \
+  -p peer_scope=group -p async_coordinator=true \
+  -p policy_flow=:model_policy -p 'policy_params={"mode":"hybrid"}' \
+  -p coordinator_trigger=selective -p budget.duration=1h \
+  "$(cat TASK.md)"
+```
+
+For the same topology with a single model, keep only the `worker` binding and
+remove `group_workers`. Keep the policy options to reuse that model for coordination.
+
 ### Three groups with one concurrent worker each
 
 Use model identifiers available in your HMZ installation. The coordinator and reviewer may
@@ -333,7 +424,7 @@ hmz exec -f "$BRAID_FLOW:braid" \
   -p max_workers=3 \
   -p max_workers_per_group=1 \
   -p policy_flow=:model_policy \
-  -p policy_params.mode=global \
+  -p 'policy_params={"mode":"global"}' \
   -p budget.duration=1h \
   "$(cat TASK.md)"
 ```
@@ -363,6 +454,11 @@ research artifacts and reports but does not declare a validated best candidate.
 | --- | --- | --- |
 | `initial_workers` | `3` | Total initial tasks, distributed round-robin across groups. |
 | `group_count` | `1` | Number of groups; no greater than `initial_workers`. |
+| `components` | `{}` | Group ID → component name for dashboard aggregation. |
+| `group_workers` | `{}` | Group ID → first writer, `worker` (default) or `alternate`. |
+| `peer_scope` | `group` | Directed task messages within `group`, across groups (`global`), or `off`. |
+| `peer_inbox_limit` | `8` | Maximum pending messages per receiving task, 1–32. |
+| `max_peer_messages_per_turn` | `8` | Total accepted live and report sends per attempt, 1–16. |
 | `max_workers_per_group` | `None` | Optional per-group concurrent task-pipeline cap. |
 | `max_turns_per_group` | `None` | Optional total charged-attempt budget per group, across all its tasks. |
 | `max_workers` | `8` | Maximum active task pipelines; `None` disables this additional cap. |
@@ -382,6 +478,8 @@ research artifacts and reports but does not declare a validated best candidate.
 | `policy_context_bytes` | `65536` | JSON evidence-snapshot byte cap for the built-in model policy/reviewer; minimum 8192. |
 | `context_scope` | `{}` | Exact applicability filters for automatic selection; unknown scope stays visible and flagged. |
 | `policy_flow` | `None` | Compatible HMZ decision flow; unset uses group-local worker proposals. |
+| `async_coordinator` | `false` | Allow one policy and its review to overlap worker dispatch. |
+| `coordinator_trigger` | `always` | `always` or `selective`. Selective mode requires a policy. |
 | `policy_params` | `{}` | JSON configuration for that decision flow. |
 | `policy_budget` | `None` | Optional child HMZ budget for a policy call. |
 | `max_policy_attempts` | `2` | Charged policy/review attempts per published report, including interrupted calls. |
@@ -389,9 +487,9 @@ research artifacts and reports but does not declare a validated best candidate.
 | `executor_params` | `{}` | JSON configuration for that executor flow. |
 | `executor_budget` | `None` | Optional child HMZ budget for one executor attempt. |
 
-The flow returns when there is no runnable or running work, including when all remaining
-tasks are paused, or when its HMZ budget stops further work. Decisions apply at completed
-turn boundaries. A single controller maintains the frontier and creates a fresh worker
+The flow returns when there is no runnable work, active attempt or pending decision,
+including when all remaining tasks are paused. Budget exhaustion stops further work.
+A single controller maintains the frontier and creates a fresh worker
 session for each charged attempt.
 
 ## Artifacts, evaluation and recovery
@@ -428,7 +526,10 @@ capability/output rejection and preservation of discoveries after policy failure
 Sharing tests cover old relevant findings, own/source continuity, exact-ID acknowledgements,
 failed-turn redelivery, scope conflicts/unknown conditions, bounded Unicode payloads, paginated
 read-only retrieval, policy excerpts and context-preparation failures that preserve unrelated work.
-They exercise real helper commands and candidate evaluation without using model or GPU services.
+They also cover mixed group assignments, reviewed synthesis, dashboard scoping, live
+replies, LiteLLM message fallback, stale controls and budget exhaustion in both scheduling
+modes. They exercise real helper commands and candidate evaluation without using model
+or GPU services.
 
 High-throughput kernel optimization is one case study. An appropriate experiment tests whether
 findings about producer layout and consumer computation can generate a better joint candidate,

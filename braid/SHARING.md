@@ -3,7 +3,8 @@
 Braid retains reports independently of their score and gives each attempt a bounded
 view of useful evidence. The shared layer has one persistence authority: HMZ's
 `FlowContext.state`. The global `search.json`, each group's `search-group-N.json`,
-context packet files and the read-only query helper are derived artifacts. No database service, embedding model or additional agent role
+dashboard views, context packet files and the read-only query helper are derived artifacts.
+No database service, embedding model or additional agent role
 is required.
 
 ## What is reused
@@ -12,6 +13,7 @@ is required.
 | --- | --- |
 | HMZ resumable state | Reports, exact delivery sets, task leases and decisions survive interruption. |
 | HMZ shell/file environments | Expose a self-contained, read-only query helper to existing worker/executor bindings. |
+| HMZ `FakeCli` and `FakeCommand` | Run live task-mail commands inside the flow on shell-capable built-in worker sessions. |
 | HMZ worktrees and existing Git/evaluator adapter | Keep candidate code and independent measurement evidence separate from claims. |
 | PFC unread/acknowledgement contract | Offer bounded batches; acknowledge only after the receiving attempt successfully publishes; retry without consuming omitted items. |
 | Hub search-then-read interaction | Locate a discovery using a compact card, then expand its exact source record. |
@@ -71,6 +73,46 @@ Group visibility is applied before retrieval. `context_scope` then filters appli
 inside that visible set—for example, hardware or workload. A matching scope, explicit source
 pin or high relevance score cannot reveal a report that has not been imported. Global policy
 choices use the same IDs as worker reports, so provenance survives a cross-group handoff.
+
+## Directed task messages
+
+Use one message for a time-sensitive hint or question. Publish a report for evidence
+that others may want to cite. A live sender may fail before it publishes, so a
+message identifies a sending **attempt**, even if no corresponding report exists.
+
+The built-in shell worker receives a temporary `PEER LEASE` for its attempt. Substitute
+that value for `$LEASE` in these examples. Keep it out of shared reports. HMZ runs the
+commands on the flow's event loop. No separate listener, database or chat log is needed.
+
+```sh
+braid-peer peers --lease "$LEASE" --offset 0
+braid-peer send --lease "$LEASE" --client-id stride1 --to-task task-2 --text "Check the stride."
+braid-peer inbox --lease "$LEASE"
+braid-peer send --lease "$LEASE" --client-id answer1 --to-task task-1 --reply-to "$ID" --text "Checking."
+```
+
+- **Addressing.** A directory page lists up to 128 eligible tasks, their groups and
+  status. Choose one other ready, running or paused task. `peer_scope=global` only
+  widens the set of recipients. Report imports still require a global policy.
+- **Retry.** Use a unique `--client-id` matching `[A-Za-z0-9_-]{1,64}` per send in the
+  attempt. Repeating an identical send returns its original ID. Reusing a key for a
+  different payload fails. Replies must point to a message received from the addressee.
+- **Delivery.** A worker polls voluntarily or receives its inbox in the next attempt's
+  prompt. Acknowledgement occurs when that attempt publishes and covers only IDs
+  actually offered. Late messages stay pending while the task is open. A failed or
+  interrupted receiver gets unacknowledged items again if it can retry. Terminal
+  tasks expire unread mail. There is no guaranteed response or mid-turn push.
+- **Fallback.** LiteLLM workers and custom executors receive the inbox and a directory
+  page in the prompt. Every worker can return `messages` entries with `to_task`, `text`
+  and optional `reply_to`. These are routed on publication, then removed from the
+  discovery. A closed recipient or full inbox rejects the note without losing the report.
+- **Budgets.** Each note has at most 512 characters. Live sends and report sends share
+  the per-attempt cap. The inbox cap applies across senders. Both default to eight.
+  These limits are separate from the shared discovery packet's byte budget.
+- **Visibility.** Public views include delivery metadata. Mail bodies and exact offers
+  remain in trusted HMZ state. Model sessions and tool logs may contain messages.
+  Worktrees and commands share a host. Use trusted collaborators and keep secrets out
+  of messages. An agent could repeat the text in its own output.
 
 ## Context selection
 

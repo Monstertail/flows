@@ -200,6 +200,7 @@ def policy_prompt(view: dict, *, max_bytes: int = 65536) -> dict:
                 "limits",
                 "direction",
                 "catalog_path",
+                "dashboard_path",
                 "catalog_command",
             )
             if key in view
