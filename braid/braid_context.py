@@ -13,10 +13,12 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 DEFAULT_BYTES = 24_576
+GLOBAL_DIGEST = "dashboard-global.json"
 _RELATIONS = ("used_sources", "supersedes", "contradicts")
 _STOP_WORDS = (
     "a an and are as at be been but by can could do does for from had has have "
@@ -41,6 +43,37 @@ def _validate_budget(max_bytes: int, limit: int) -> None:
         raise ValueError("max_bytes must be an integer of at least 256")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 1000:
         raise ValueError("limit must be an integer between 0 and 1000")
+
+
+def digest_page(
+    digest: dict, offset: int = 0, *, max_bytes: int = DEFAULT_BYTES
+) -> dict:
+    """Read up to eight whole groups from the compact worker projection."""
+    _validate_budget(max_bytes, 0)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("dashboard offset must be a nonnegative integer")
+    if (
+        not isinstance(digest, dict)
+        or "best_score" not in digest
+        or not isinstance(digest.get("groups"), dict)
+    ):
+        raise ValueError("invalid global dashboard")
+    groups = digest["groups"]
+    start = min(offset, len(groups))
+    rows = dict(islice(groups.items(), start, start + 8))
+    # Keep every score, ID and note intact. Advance by the actual number sent.
+    while True:
+        end = start + len(rows)
+        page = {
+            **digest,
+            "groups": rows,
+            "next_offset": end if end < len(groups) else None,
+        }
+        if byte_size(page) <= max_bytes:
+            return page
+        if len(rows) <= 1:
+            raise ValueError("global dashboard page cannot fit max_bytes")
+        rows.popitem()
 
 
 def _reports(catalog: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -544,14 +577,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     read.add_argument("report_id")
     read.add_argument("--offset", type=int, default=0)
     read.add_argument("--length", type=int, default=4096)
+    dashboard = commands.add_parser("dashboard", help="Read the optional global digest")
+    dashboard.add_argument("--offset", type=int, default=0)
     error_budget = DEFAULT_BYTES
     try:
         args = parser.parse_args(argv)
         _validate_budget(args.max_bytes, 0)
         error_budget = args.max_bytes
-        catalog = json.loads(Path(args.catalog).read_text(encoding="utf-8"))
+        path = Path(args.catalog)
+        if args.command == "dashboard":
+            path = path.with_name(GLOBAL_DIGEST)
+            if not path.is_file():
+                raise ValueError("global dashboard unavailable for this run")
+        catalog = json.loads(path.read_text(encoding="utf-8"))
         budget = args.max_bytes
-        if args.command == "search":
+        if args.command == "dashboard":
+            result = digest_page(catalog, args.offset, max_bytes=budget)
+        elif args.command == "search":
             scope = {}
             for item in args.scope:
                 key, separator, value = item.partition("=")

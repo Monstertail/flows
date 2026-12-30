@@ -40,7 +40,12 @@ continuations or new experiments. See [the design comparison](COLLABORATION.md).
 
 ## Architecture
 
-![Braid architecture showing one cross-group request, its owner, a directed exchange and a result for both requesters](assets/architecture.svg)
+![Global dashboard, group boards and an optional coordinator above parallel tasks that can synthesize locally or exchange a scoped request and reply](assets/architecture.svg)
+
+In [hierarchical mode](#hierarchical-coordination), groups can read a compact global
+dashboard on demand and run their own joint experiments. The global policy handles
+cross-group decisions, high costs and major conflicts. The Python controller
+enforces the same source, queue and budget checks on both paths.
 
 The controller schedules ready tasks asynchronously. `initial_workers` is the **total initial
 task count**, distributed round-robin over `group_count` groups. The default `group_count=1`
@@ -72,6 +77,13 @@ IDs, summaries, candidate commits and scores. There is no dashboard server.
 | Operator | `dashboard.html` | Run → component → group → task history |
 | Coordinator | `dashboard.json` via `PolicyInput.dashboard_path` | Group counts, latest IDs and valid scores, then exact reports via the global catalog |
 | Worker | `dashboard-group-N.json` via `GROUP DASHBOARD` | Local tasks, latest results and explicit imports, then the scoped catalog |
+| Worker, on demand | `dashboard-global.json` via `GLOBAL DASHBOARD` | Group activity, best scores, latest report IDs, contradiction counts and optional public notes |
+
+The last view is enabled by hierarchical coordination or independently with
+`-p global_digest=true`. Append `dashboard` to the supplied `CATALOG COMMAND` to read
+up to eight groups. Use `dashboard --offset N` with the returned `next_offset`.
+A text-only worker can request a page on its next turn. Reading the digest does
+not import a report. See [visibility and paging](SHARING.md#global-dashboard-on-demand).
 
 `components` maps group IDs to display names. Groups with the same name share a
 rollup. Each group still controls its own evidence. An unlisted group appears under
@@ -155,24 +167,57 @@ tasks free to continue.
 
 ### Who decides?
 
-The planner proposes the initial objectives. After that, **a policy proposes; the controller
-admits and schedules; an optional reviewer reviews the final synthesis proposals; the optional
-evaluator judges candidates.** The default policy uses the worker's proposals within its group. Cross-group imports or
-assignments require a global Python policy or the built-in model policy.
+The planner proposes the initial objectives. Workers or a policy propose follow-ups.
+The controller admits and schedules tasks. An optional reviewer checks synthesis
+proposals and an independent evaluator can measure candidates. The default policy
+uses the worker's proposals within its group. Cross-group imports or assignments
+require a global Python policy or the built-in model policy.
 
 At the start of a turn, a worker receives its task checkpoint, its previous report and
 explicit sources, plus relevant historical findings and unread notices
 (`report_context`, default 12 additional cards). The worker may abstain or
 propose follow-up experiments. The controller checks that source IDs exist, are distinct and are visible to the destination
 group; that synthesis draws on at least two distinct tasks; that an explicitly chosen base
-belongs to the sources; and that duplicate and capacity limits permit admission. With a reviewer
-configured, unapproved synthesis proposals are rejected. Admitted tasks enter the ready queue.
+belongs to the sources; and that duplicate and capacity limits permit admission. Where
+review applies, unapproved synthesis proposals are rejected. Admitted tasks enter the ready queue.
 Expand does not replace its parent: parent continuation and child admission are separate decisions.
 
-Exploration normally starts from the reporting task's candidate. Synthesis starts from the
+Exploration normally starts from the reporting task's candidate. Synthesis normally starts from the
 best validated commit visible to the destination group (or the baseline if there is none),
 unless a source commit is selected explicitly. It is a fresh experiment, not an automatic multi-parent Git merge. A nonwinning
 or negative result remains available for later exploration.
+
+### Hierarchical coordination
+
+Use `-p policy_flow=:model_policy -p coordinator_trigger=hierarchical -p async_coordinator=true`.
+The [four-group example](#mixed-team-with-four-groups-and-two-components) shows the full command.
+A compatible Python policy can replace `:model_policy`.
+
+Suppose two attention tasks report a faster layout and a cheaper reduction. A worker
+can propose a joint test using those two report IDs. The controller checks the sources
+and budget, then schedules a regular group writer in a fresh worktree. The group keeps
+its usual model rotation. The default base is the best validated **local** candidate
+including the baseline. An imported winner cannot silently become the base.
+
+| What needs a decision | Who handles it |
+| --- | --- |
+| Ordinary exploration or synthesis from local tasks | The group. Local synthesis skips the coordinator, reviewer and dedicated `synthesis_worker`. |
+| A proposal targets another group or cites a foreign report, even one already imported | Global policy. The target group must have the exact sources before admission. |
+| A worker sets `proposal.escalation` to `high_cost` or `major_conflict` | Global policy. Explain the expected expense or conflict in `rationale`. |
+| A synthesis cites two reports linked by a validated `contradicts` reference | Global policy. The controller checks the link, while the claim itself still needs testing. |
+| An entire turn needs global help, including a request to import evidence without spawning work | Tag the report `cross_group`, `high_cost` or `major_conflict`. This escalates the whole batch. |
+
+Cost is declared by workers. The router does not predict GPU time or token spend.
+Routine blockers, isolated disagreements and the request/claim/P2P protocol
+do not call the coordinator. A proposal-level flag keeps unrelated work local.
+
+The controller splits a mixed report once, in worker order up to `max_new_tasks_per_turn`.
+It handles local proposals immediately. Each local proposal consumes one slot even if
+admission fails. A single policy call gets the escalated subset and remaining slots.
+With async coordination, local work can run while the call is pending. The policy can
+abstain, share evidence or propose new work. A declined escalation stays declined,
+including in hybrid mode. The optional reviewer and specialist writer apply only
+to synthesis on the global path. [See a mixed report and its recovery behavior](SHARING.md#mixed-proposals).
 
 ### Shared discoveries
 
@@ -221,6 +266,10 @@ compatibility or automatic permission expansion.
 | A Python flow | Select proposals, cross-group imports and task controls from the global snapshot. |
 | `policy_flow=:model_policy`, `policy_params={"mode":"global"}` | A read-only coordinator chooses proposals, imports, priorities, pauses and resumes. |
 | `policy_flow=:model_policy`, `policy_params={"mode":"hybrid"}` | Retain a share of local exploration; the coordinator can add synthesis, imports and task controls. Refill unused proposal slots with local work. |
+
+These model-policy choices apply to `always` and `selective`. Hierarchical mode
+handles the local proposals first and gives the coordinator full discretion over
+the escalated subset in either mode.
 
 The model policy defaults to `hybrid`. It can share evidence or adjust ongoing tasks even when
 it proposes no new experiment. With a single proposal slot it may choose synthesis; if it
@@ -303,7 +352,8 @@ when the workers have finished. The live dashboard may be newer than the snapsho
 With a configured policy, `coordinator_trigger=selective` calls it for a blocked
 report, an explicit `escalate` tag, a reported contradiction or a synthesis proposal.
 Other reports use the group-local worker policy and can expand immediately. Use
-`always` when every proposal needs global selection. Binding a coordinator alone
+[`hierarchical`](#hierarchical-coordination) to let groups decide routine synthesis,
+or `always` when every report needs global selection. Binding a coordinator alone
 does not enable a policy. Async mode overlaps calls with useful work, but a long
 queue of decisions can still extend the end of the run.
 
@@ -374,9 +424,9 @@ exposed as a bounded subflow; this implementation does not claim parity with PFC
 | --- | --- | --- |
 | `worker` | Yes | Runs independently spawned exploration or synthesis sessions. |
 | `planner` | No | Generates the initial complementary objectives; defaults to the worker narrowed to read-only. |
-| `reviewer` | No | Reviews synthesis proposals in a read-only turn; does not determine scores or write candidates. |
+| `reviewer` | No | Reviews final synthesis proposals. Hierarchical mode exempts autonomous local synthesis. |
 | `alternate` | When selected by `group_workers` or rotation | Starts selected groups or alternates within a task. |
-| `synthesis_worker` | No | Writes every synthesis attempt when bound, overriding group selection and rotation. |
+| `synthesis_worker` | No | Overrides group selection and rotation for synthesis, except autonomous local synthesis in hierarchical mode. |
 | `coordinator` | No | Read-only model consulted by a configured policy; defaults to the worker narrowed to read-only. |
 
 Bind only `worker` for a homogeneous team. The planner and built-in model policy
@@ -413,7 +463,8 @@ concurrency cap; use your HMZ CLI's JSON null representation if setting it on th
 
 Run this from a clean task repository with a `TASK.md` and replace the three
 model identifiers. Each group can run two workers. The fourth group starts on
-the alternate binding, and joint experiments use the stronger writer.
+the alternate binding. The stronger model decides escalations and writes
+globally selected synthesis tasks. Omit `synthesis_worker` to use it only for coordination.
 
 ```sh
 BRAID_FLOW=/absolute/path/to/flows/braid
@@ -429,8 +480,8 @@ hmz exec -f "$BRAID_FLOW:braid" \
   -p 'components={"group-1":"packing","group-2":"packing","group-3":"compute","group-4":"compute"}' \
   -p 'group_workers={"group-4":"alternate"}' \
   -p peer_scope=group -p group_requests=true -p async_coordinator=true \
-  -p policy_flow=:model_policy -p 'policy_params={"mode":"hybrid"}' \
-  -p coordinator_trigger=selective -p budget.duration=1h \
+  -p policy_flow=:model_policy -p coordinator_trigger=hierarchical \
+  -p budget.duration=1h \
   "$(cat TASK.md)"
 ```
 
@@ -488,6 +539,7 @@ research artifacts and reports but does not declare a validated best candidate.
 | `initial_workers` | `3` | Total initial tasks, distributed round-robin across groups. |
 | `group_count` | `1` | Number of groups; no greater than `initial_workers`. |
 | `components` | `{}` | Group ID → component name for dashboard aggregation. |
+| `global_digest` | `false` | Publish a compact, read-only global view for workers. Hierarchical mode enables it automatically. |
 | `group_workers` | `{}` | Group ID → first writer, `worker` (default) or `alternate`. |
 | `peer_scope` | `group` | Directed task messages within `group`, across groups (`global`), or `off`. |
 | `group_requests` | `false` | Address another group, claim work, exchange scoped messages and return results. Requires two or more groups and peer messaging. |
@@ -513,7 +565,7 @@ research artifacts and reports but does not declare a validated best candidate.
 | `context_scope` | `{}` | Exact applicability filters for automatic selection; unknown scope stays visible and flagged. |
 | `policy_flow` | `None` | Compatible HMZ decision flow; unset uses group-local worker proposals. |
 | `async_coordinator` | `false` | Allow one policy and its review to overlap worker dispatch. |
-| `coordinator_trigger` | `always` | `always` or `selective`. Selective mode requires a policy. |
+| `coordinator_trigger` | `always` | `always`, `selective` or [`hierarchical`](#hierarchical-coordination). The last two require a policy. |
 | `policy_params` | `{}` | JSON configuration for that decision flow. |
 | `policy_budget` | `None` | Optional child HMZ budget for a policy call. |
 | `max_policy_attempts` | `2` | Charged policy/review attempts per published report, including interrupted calls. |
@@ -563,7 +615,9 @@ read-only retrieval, policy excerpts and context-preparation failures that prese
 They also cover mixed group assignments, reviewed synthesis, dashboard scoping, live
 replies, LiteLLM message fallback, stale controls and budget exhaustion in both scheduling
 modes. Request tests exercise competing claims, interrupted handoffs, scoped messages,
-result delivery to multiple requesters and controller-supplied receipts. They exercise real helper commands and candidate evaluation without using model
+result delivery to multiple requesters and controller-supplied receipts. Hierarchy tests
+cover digest isolation and pagination, local synthesis during an outstanding policy call,
+mixed-batch recovery and shared proposal limits. They exercise real helper commands and candidate evaluation without using model
 or GPU services.
 
 High-throughput kernel optimization is one case study. An appropriate experiment tests whether

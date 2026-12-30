@@ -75,6 +75,9 @@ class Proposal(Record):
     sources: list[str] = Field(default_factory=list, max_length=16)
     base_report: str | None = None
     group_id: str | None = None
+    escalation: Literal["high_cost", "major_conflict"] | None = Field(
+        default=None, exclude_if=lambda reason: reason is None
+    )
 
 
 class InitialPlan(Record):
@@ -108,6 +111,12 @@ class PeerDelivery(PeerMessage):
 class TurnReport(Record):
     status: Literal["continue", "complete", "blocked"]
     summary: str = Field(min_length=1, max_length=8000)
+    global_note: str | None = Field(
+        default=None, min_length=1, max_length=160, exclude_if=lambda note: note is None
+    )
+    digest_offset: int | None = Field(
+        default=None, ge=0, strict=True, exclude_if=lambda offset: offset is None
+    )
     findings: list[str] = Field(default_factory=list, max_length=20)
     proposals: list[Proposal] = Field(default_factory=list, max_length=16)
     messages: list[PeerMessage] = Field(
@@ -182,6 +191,7 @@ class Task(Record):
     checkpoint: str
     key: str
     group_id: str = "group-1"
+    local_synthesis: bool = Field(default=False, exclude_if=lambda local: not local)
     status: Literal["ready", "running", "paused", "complete", "blocked", "expired"] = (
         "ready"
     )
@@ -248,6 +258,16 @@ class DecisionRecord(Record):
     error: str | None = None
 
 
+class Escalation(Record):
+    """Indices refer to the original published report, including after resume."""
+
+    reasons: list[Literal["cross_group", "high_cost", "major_conflict"]] = Field(
+        min_length=1
+    )
+    local_indices: list[int]
+    global_indices: list[int]
+
+
 class PolicyInput(Record):
     """Serializable policy snapshot, separate from the controller's live state."""
 
@@ -264,6 +284,9 @@ class PolicyInput(Record):
     direction: Literal["minimize", "maximize"] = "maximize"
     catalog_path: str
     dashboard_path: str = ""
+    escalation: Escalation | None = Field(
+        default=None, exclude_if=lambda route: route is None
+    )
     shared_context: dict[str, JsonValue] = Field(default_factory=dict)
     catalog_command: str = ""
     prompt_max_bytes: int = Field(default=65536, ge=8192)
@@ -284,6 +307,9 @@ class SearchState(Record):
     reports: dict[str, Discovery] = Field(default_factory=dict)
     ready: list[str] = Field(default_factory=list)
     pending_decisions: list[str] = Field(default_factory=list)
+    escalations: dict[str, Escalation] = Field(
+        default_factory=dict, exclude_if=lambda routes: not routes
+    )
     decisions: dict[str, DecisionRecord] = Field(default_factory=dict)
     decision_attempts: dict[str, int] = Field(default_factory=dict)
     context_records: dict[str, ContextRecord] = Field(default_factory=dict)
@@ -348,6 +374,15 @@ class SearchState(Record):
                 source not in self.reports for source in sources
             ):
                 raise ValueError("unknown or duplicate imported report")
+        for ident, route in self.escalations.items():
+            if ident not in self.reports:
+                raise ValueError("unknown escalation report")
+            count = min(
+                self.limits.max_new_tasks_per_turn,
+                len(self.reports[ident].report.proposals),
+            )
+            if sorted(route.local_indices + route.global_indices) != list(range(count)):
+                raise ValueError("invalid escalation indices")
         return self
 
     @model_validator(mode="after")
@@ -840,11 +875,15 @@ class SearchState(Record):
             if report.origin_group_id == group_id or ident in imported
         ]
 
-    def _visible_best(self, group_id: str) -> Receipt | None:
+    def _visible_best(
+        self, group_id: str, *, local_only: bool = False
+    ) -> Receipt | None:
         candidates = (
             [self.baseline_receipt] if self.baseline_receipt is not None else []
         )
         for ident in self.visible_report_ids(group_id):
+            if local_only and self.reports[ident].origin_group_id != group_id:
+                continue
             receipt = self.reports[ident].receipt
             if receipt is not None and receipt.valid:
                 candidates.append(receipt)
@@ -1108,7 +1147,12 @@ class SearchState(Record):
         return True
 
     def _admit(
-        self, proposal: Proposal, parent: Discovery, *, global_policy: bool = False
+        self,
+        proposal: Proposal,
+        parent: Discovery,
+        *,
+        global_policy: bool = False,
+        autonomous: bool = False,
     ) -> None:
         group_id = proposal.group_id or parent.origin_group_id
         if group_id not in self.groups:
@@ -1133,7 +1177,9 @@ class SearchState(Record):
                 raise ValueError("base_report must be a source")
             base = self.reports[proposal.base_report].commit
         elif proposal.kind == "synthesize":
-            best = self._visible_best(group_id)
+            # An imported winner must not silently turn a local combination into
+            # a cross-group experiment. Explicit foreign bases are escalated.
+            best = self._visible_best(group_id, local_only=autonomous)
             base = best.commit if best else self.baseline
         else:
             if parent.id not in visible:
@@ -1144,6 +1190,8 @@ class SearchState(Record):
         created = self._new_task(
             proposal.objective, proposal.kind, sources, base, group_id
         )
+        if created is not None and autonomous and proposal.kind == "synthesize":
+            created.local_synthesis = True
         if created is None:
             self.event(
                 "proposal_not_admitted",
@@ -1256,7 +1304,7 @@ class SearchState(Record):
             for task_id in selected:
                 self.event("task_prioritized", task=task_id, report=parent.id)
 
-    def publish(self, discovery: Discovery) -> None:
+    def publish(self, discovery: Discovery, *, hierarchical: bool = False) -> None:
         """Retain a completed turn before any fallible decision-policy work."""
         task = self._check_lease(discovery.task_id, discovery.generation)
         if discovery.id != f"{task.id}:{task.turns}" or discovery.id in self.reports:
@@ -1335,6 +1383,76 @@ class SearchState(Record):
         self.event(
             "turn_finished", task=task.id, generation=task.turns, status=task.status
         )
+        if hierarchical:
+            self._route_hierarchical(discovery)
+
+    def _route_hierarchical(self, parent: Discovery) -> None:
+        """Split once at publication, before waiting for a policy slot.
+
+        A checkpoint contains either the entire split or none of it. Retrying
+        a pending decision therefore never replays its already handled siblings.
+        """
+        report = parent.report
+        batch = report.proposals[: self.limits.max_new_tasks_per_turn]
+        flags = {"cross_group", "high_cost", "major_conflict"}.intersection(report.tags)
+        reasons = set(flags)
+        local, escalated = [], []
+        for index, proposal in enumerate(batch):
+            triggers = set(flags)
+            if proposal.escalation:
+                triggers.add(proposal.escalation)
+            if (
+                proposal.group_id is not None
+                and proposal.group_id != parent.origin_group_id
+            ):
+                triggers.add("cross_group")
+            sources = set(proposal.sources)
+            for ident in sources:
+                source = self.reports.get(ident)
+                if source is None:
+                    continue  # Unknown IDs fail the ordinary admission check.
+                if source.origin_group_id != parent.origin_group_id:
+                    triggers.add("cross_group")
+                if proposal.kind == "synthesize" and sources.intersection(
+                    source.references.get("contradicts", [])
+                ):
+                    triggers.add("major_conflict")
+            if triggers:
+                reasons.update(triggers)
+                escalated.append(index)
+            else:
+                local.append(index)
+
+        if not reasons:
+            self.apply_decision(
+                parent.id,
+                DecisionRecord(
+                    decision=Decision(proposals=batch, reason="Local group decision."),
+                    policy="worker",
+                    input_hash=hashlib.sha256(
+                        parent.model_dump_json().encode()
+                    ).hexdigest(),
+                ),
+                autonomous=True,
+            )
+            return
+        self.escalations[parent.id] = Escalation(
+            reasons=sorted(reasons), local_indices=local, global_indices=escalated
+        )
+        self._admit_batch(parent, [batch[i] for i in local], autonomous=True)
+        self.event(
+            "decision_escalated",
+            report=parent.id,
+            reasons=",".join(sorted(reasons)),
+            local_count=len(local),
+            global_count=len(escalated),
+        )
+
+    def policy_slots(self, report_id: str) -> int:
+        route = self.escalations.get(report_id)
+        return self.limits.max_new_tasks_per_turn - (
+            len(route.local_indices) if route else 0
+        )
 
     def reserve_decision(self, report_id: str, max_attempts: int) -> bool:
         """Charge a policy attempt before dispatch; interruption never refunds it."""
@@ -1357,6 +1475,7 @@ class SearchState(Record):
         record: DecisionRecord,
         *,
         global_policy: bool = False,
+        autonomous: bool = False,
         observed_tasks: dict[str, Task] | None = None,
     ) -> bool:
         """Admit a final, reviewed proposal batch once, without changing its sources."""
@@ -1364,6 +1483,8 @@ class SearchState(Record):
             return False
         if report_id not in self.reports or report_id not in self.pending_decisions:
             raise ValueError("decision requires a pending published report")
+        if report_id in self.escalations and not global_policy:
+            raise ValueError("escalated work requires a global policy")
         record = record.model_copy(deep=True)
         discovery = self.reports[report_id]
         # An asynchronous policy can finish after workers advance. Validate all
@@ -1398,25 +1519,14 @@ class SearchState(Record):
                     reason=str(why),
                 )
         self._control_tasks(controls, discovery, global_policy=global_policy)
-        proposals = record.decision.proposals[: self.limits.max_new_tasks_per_turn]
-        for i, proposal in enumerate(proposals):
-            if (
-                proposal.kind == "synthesize"
-                and record.review is not None
-                and i not in record.review.approved_indices
-            ):
-                self.event(
-                    "proposal_not_admitted",
-                    report=discovery.id,
-                    reason="review rejected",
-                )
-                continue
-            try:
-                self._admit(proposal, discovery, global_policy=global_policy)
-            except ValueError as why:
-                self.event(
-                    "proposal_not_admitted", report=discovery.id, reason=str(why)
-                )
+        proposals = record.decision.proposals[: self.policy_slots(report_id)]
+        self._admit_batch(
+            discovery,
+            proposals,
+            global_policy=global_policy,
+            autonomous=autonomous,
+            review=record.review,
+        )
         self._prioritize(controls.prioritize, discovery, global_policy=global_policy)
         self.decisions[report_id] = record
         self.pending_decisions.remove(report_id)
@@ -1430,6 +1540,39 @@ class SearchState(Record):
             global_policy=int(global_policy),
         )
         return True
+
+    def _admit_batch(
+        self,
+        discovery: Discovery,
+        proposals: list[Proposal],
+        *,
+        global_policy: bool = False,
+        autonomous: bool = False,
+        review: ProposalReview | None = None,
+    ) -> None:
+        for i, proposal in enumerate(proposals):
+            if (
+                proposal.kind == "synthesize"
+                and review is not None
+                and i not in review.approved_indices
+            ):
+                self.event(
+                    "proposal_not_admitted",
+                    report=discovery.id,
+                    reason="review rejected",
+                )
+                continue
+            try:
+                self._admit(
+                    proposal,
+                    discovery,
+                    global_policy=global_policy,
+                    autonomous=autonomous,
+                )
+            except ValueError as why:
+                self.event(
+                    "proposal_not_admitted", report=discovery.id, reason=str(why)
+                )
 
     def complete(self, discovery: Discovery) -> None:
         """Compatibility wrapper for the default worker-proposed search policy."""

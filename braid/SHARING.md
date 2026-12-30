@@ -74,6 +74,86 @@ inside that visible set—for example, hardware or workload. A matching scope, e
 pin or high relevance score cannot reveal a report that has not been imported. Global policy
 choices use the same IDs as worker reports, so provenance survives a cross-group handoff.
 
+## Global dashboard on demand
+
+With `coordinator_trigger=hierarchical` or `global_digest=true`, the same HMZ
+checkpoint produces a worker digest alongside the coordinator index. The prompt
+includes a path to `dashboard-global.json`. The controller keeps the contents out
+of ordinary worker prompts. The view works even with `peer_scope=off`.
+
+Append `dashboard --offset 0` to the worker's existing `CATALOG COMMAND`. Continue
+with the returned `next_offset` until it is null. A page includes up to eight
+whole groups within `context_max_bytes`. For a worker without file access, the
+following fields in a normal turn request the first page on its next attempt.
+
+```json
+{
+  "status": "continue",
+  "summary": "Test a second tile size on the same input.",
+  "global_note": "Packing group is testing 16-byte alignment on TP2.",
+  "digest_offset": 0
+}
+```
+
+`GLOBAL DIGEST` appears on the next turn of that task. Omit `digest_offset` to
+stop reading. Requesting a page does not extend the task or its budget. Pages
+reflect the latest published snapshot, so scores may change between reads.
+
+- The digest contains the optimization direction, run best score, pending decision
+  count and aggregate request counts when enabled. Each group lists its component,
+  activity counts, local best valid report and score, latest report ID and count
+  of contradiction links to known visible reports.
+- A group can publish one short `global_note` of up to 160 characters with its
+  latest report. A subsequent report without a note clears that group's note.
+  Use it for a public lead such as a shared interface constraint. Never put
+  private messages there. A worker note is an unverified claim.
+- Task objectives, commits, automatic report excerpts, evaluator logs and private
+  exchanges stay out of the digest. A read neither acknowledges a discovery nor
+  changes `get`, `read` or search visibility. For a useful foreign lead, ask the
+  group a question or request an explicit report import through the global policy.
+
+## Mixed proposals
+
+In hierarchical mode, suppose tasks 1 and 3 belong to the attention group and
+task 2 belongs to the packing group. The attention worker can try a local
+combination while asking for one cross-group decision in the same turn.
+
+```json
+{
+  "status": "complete",
+  "summary": "The new tile needs a matching reduction. The packing constraint is still open.",
+  "proposals": [
+    {
+      "kind": "synthesize",
+      "sources": ["task-1:1", "task-3:1"],
+      "objective": "Measure the tile with the new local reduction.",
+      "rationale": "Both changes affect the same attention loop."
+    },
+    {
+      "kind": "synthesize",
+      "sources": ["task-2:1", "task-3:1"],
+      "objective": "Test the packed layout across the whole pipeline.",
+      "rationale": "The layout may remove a conversion but needs a full workload sweep.",
+      "escalation": "high_cost"
+    }
+  ]
+}
+```
+
+With two slots and no conflict between the local sources, the controller handles
+index 0 immediately. The policy receives index 1 as its sole trigger proposal.
+`PolicyInput.escalation` records the reasons (`cross_group`, `high_cost`) and
+the original zero-based indices. `limits.max_new_tasks_per_turn` in this snapshot
+is the remaining allowance. A reviewer, if bound, indexes the policy's **final**
+proposal list starting at zero. The cross-group test needs `task-2:1` imported
+into the destination group before admission.
+
+The original report and its split are checkpointed together. Inspect
+`search.json` under `escalations[report_id]` and `decisions[report_id]`.
+Only the global portion remains pending after the split. A retry cannot resubmit
+the local proposal, increase the shared allowance or bypass the review. A failed
+or declined policy leaves the local admission intact.
+
 ## Directed task messages
 
 Use one message for a time-sensitive hint or question. Publish a report for evidence

@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from html import escape
 
-from braid_context import encode
+from braid_context import GLOBAL_DIGEST, encode
 from braid_state import Discovery, Receipt, SearchState, Task
 
 _PAGE = """<!doctype html>
@@ -123,7 +123,9 @@ def _request_views(search: SearchState) -> tuple[dict, dict, str]:
     return groups, {"request_counts": counts}, html
 
 
-def dashboard_views(search: SearchState) -> dict[str, str]:
+def dashboard_views(
+    search: SearchState, *, global_digest: bool = False
+) -> dict[str, str]:
     """Render the operator snapshot, policy index and per-group worker views.
 
     Whitelist every field. In particular, never copy inboxes, prompts or raw
@@ -133,12 +135,21 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
     groups = defaultdict(list)
     tasks = defaultdict(list)
     history = defaultdict(list)
+    newest = {}
+    conflicts = Counter()
+    digest_groups = {}
     for group_id, group in search.groups.items():
         groups[group.component].append(group_id)
     for task in search.tasks.values():
         tasks[task.group_id].append(task)
     for item in search.reports.values():
         history[item.task_id].append(item)
+        if global_digest:
+            # Publication order, independent of task order or generation number.
+            newest[item.origin_group_id] = item
+            conflicts[item.origin_group_id] += len(
+                item.references.get("contradicts", [])
+            )
 
     overview = {}
     group_requests, request_stats, request_html = _request_views(search)
@@ -168,6 +179,18 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
                 "best": _best_card(winner),
                 "imports": len(search.imports[group_id]),
             }
+            if global_digest:
+                last = newest.get(group_id)
+                digest_groups[group_id] = {
+                    "component": name,
+                    "counts": stats,
+                    "best": _best_card(winner),
+                    "latest": last.id if last else None,
+                    "contradictions": conflicts[group_id],
+                }
+                # Never substitute a private summary or carry a stale note forward.
+                if last and last.report.global_note:
+                    digest_groups[group_id]["global_note"] = last.report.global_note
             cards = {}
             for task in group_tasks:
                 item = local.get(task.last_report)
@@ -220,6 +243,16 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
 
     best = search.best
     pending = len(search.pending_decisions)
+    if global_digest:
+        views[GLOBAL_DIGEST] = encode(
+            {
+                "direction": search.direction,
+                "best_score": best.score if best and best.valid else None,
+                "pending_decisions": pending,
+                "groups": digest_groups,
+                **request_stats,
+            }
+        )
     views["dashboard.json"] = encode(
         {
             "run_id": search.run_id,

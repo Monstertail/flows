@@ -33,6 +33,13 @@ and its evaluated outcome.
 
 ## What existing systems already share
 
+Using the terms in Letta's [Studying Swarm Architectures](https://www.letta.com/blog/studying-swarm-architectures/),
+Braid uses Message Board coordination within groups and direct messages for
+specific dependencies. Its task graph evolves as workers propose experiments
+and cite discoveries. Letta's Dynamic Workflows allow a model to write executable
+control flow at runtime. In Braid, the HMZ flow defines the available operations
+and the Python controller checks each proposed change to the task graph.
+
 The same article describes **Agents& Hub** threads joined through links, generic MCP
 messaging, searchable interactions, and **Agents& ID** identities with memory files.
 It separates persistent context holders from individual tasks. The public
@@ -129,13 +136,19 @@ On return, the controller checks task controls against their original snapshots
 and admits proposals against current capacity and source visibility. Pending
 decisions keep the run alive. The optional `selective` trigger lets ordinary
 worker proposals take the group-local path while global coordination is busy.
-Both paths use HMZ [subflow composition](https://humanfia.ai/humanize/builder/calling-flows).
+The [hierarchical trigger](README.md#hierarchical-coordination) also admits local
+synthesis at publication, including local proposals in a mixed report. The policy
+gets only the escalated proposals and the remaining budget. A worker can flag a
+high cost or a major conflict. The controller also detects cross-group inputs
+and assignments, and links between contradictory synthesis sources. Global
+policy calls use HMZ [subflow composition](https://humanfia.ai/humanize/builder/calling-flows).
 
 ### Choosing who should see an update
 
 One run-wide record supports several read patterns. A human can drill down in the
 HTML dashboard, a coordinator can compare component and group summaries, and a
-worker can inspect a scoped group board. Components are display labels. Sharing
+worker can inspect a scoped group board or pull a [compact global digest](SHARING.md#global-dashboard-on-demand).
+Components are display labels. Sharing
 one label grants no access to another group's reports. Workers can send short
 unicast hints directly without invoking the coordinator. To reuse a cross-group
 result as evidence, the controller still imports the exact report ID.

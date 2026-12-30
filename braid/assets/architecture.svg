@@ -1,113 +1,131 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="848" viewBox="0 0 1024 848" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
-  <title id="title">Braid architecture</title>
-  <desc id="desc">The Python controller schedules parallel workers and imports reports. An optional coordinator proposes changes asynchronously. Each group has a board and directed task messages. With group requests enabled, A1 and A2 send the same key and text to Group B. One task, B1, claims the request. The request ID lets each requester message the current owner directly during the claim. B1 returns a short reply referencing its published report to both requesters. Full reports require a separate import. An optional evaluator supplies receipts. The same HMZ state drives scheduling and hierarchical dashboards.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="928" viewBox="0 0 1024 928" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+  <title id="title">Braid · Hierarchical coordination</title>
+  <desc id="desc">The Python controller schedules tasks and imports reports. HMZ state drives the global dashboard, which summarizes groups by component. Workers can read a compact digest on demand. An optional read-only coordinator uses the full index for cross-group experiments, high costs or major conflicts. Parallel workers can propose local synthesis without a coordinator. Separately, A1 and A2 send one shared request to Group B. B1 claims it, exchanges direct messages with the requesters and returns its result to both. The independent evaluator can measure candidates.</desc>
   <defs>
-    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0L7 3.5L0 7Z" fill="#718479"/></marker>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0L7 3.5L0 7Z" fill="#587667"/></marker>
     <marker id="peer" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0L6 3L0 6Z" fill="#9d5328"/></marker>
   </defs>
-  <rect x="1" y="1" width="1022" height="846" rx="16" fill="#fbfaf5" stroke="#cfd6cb"/>
-  <text x="36" y="44" fill="#245846" font-size="26" font-weight="700">Braid · Parallel exploration</text>
-  <text x="36" y="72" fill="#526557" font-size="16">Use one model across roles or bind separate models for coordination and synthesis.</text>
+  <rect x="1" y="1" width="1022" height="926" rx="16" fill="#fbfaf5" stroke="#cfd6cb"/>
+  <text x="36" y="46" fill="#245846" font-size="26" font-weight="700">Braid · Hierarchical coordination</text>
+  <text x="988" y="44" text-anchor="end" fill="#526557" font-size="16">One model or a mixed team</text>
 
-  <!-- Suggestions are distinct from admission and scheduling. -->
-  <rect x="36" y="98" width="464" height="92" rx="12" fill="#245846"/>
-  <text x="58" y="136" fill="#fffdf6" font-size="23" font-weight="650">Python controller</text>
-  <text x="58" y="164" fill="#e3ede2" font-size="16">Schedules tasks, checks budgets, imports reports</text>
-  <path d="M628 147H506" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <text x="567" y="134" text-anchor="middle" font-size="15" fill="#526557">Proposals</text>
-  <rect x="634" y="98" width="354" height="92" rx="12" fill="#edf3e9" stroke="#adc8b5" stroke-dasharray="6 4"/>
-  <text x="656" y="136" fill="#245846" font-size="21" font-weight="650">Read-only coordinator</text>
-  <text x="656" y="164" fill="#415d4e" font-size="16">Optional · can run asynchronously</text>
-  <path d="M224 190V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <path d="M224 215H800V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
-
-  <!-- Tasks are the stable addresses even when worker sessions change. -->
-  <rect x="36" y="245" width="376" height="406" rx="12" fill="#fffdf7" stroke="#b7cdbc"/>
-  <text x="56" y="278" fill="#245846" font-weight="650" font-size="21">Group A</text>
-  <rect x="56" y="296" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
-  <rect x="266" y="296" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
-  <g text-anchor="middle" font-size="17" font-weight="600" fill="#245846">
-    <text x="119" y="326">Task A1</text>
-    <text x="329" y="326">Task A2</text>
+  <!-- Local admission and global policy share the same controller. -->
+  <rect x="36" y="72" width="400" height="140" rx="12" fill="#edf3e9" stroke="#b7cdbc"/>
+  <text x="58" y="108" fill="#245846" font-size="22" font-weight="650">Python controller</text>
+  <g fill="#415d4e" font-size="17">
+    <text x="58" y="139">Checks budgets and admits proposals</text>
+    <text x="58" y="165">Schedules workers in parallel</text>
+    <text x="58" y="191">Imports selected reports across groups</text>
   </g>
-  <rect x="612" y="245" width="376" height="406" rx="12" fill="#fffdf7" stroke="#becfdb"/>
-  <text x="632" y="278" fill="#395f77" font-weight="650" font-size="21">Group B</text>
-  <g font-size="15" text-anchor="end" fill="#526557">
-    <text x="392" y="277">Parallel workers</text>
-    <text x="968" y="277">Parallel workers</text>
+  <rect x="588" y="72" width="400" height="140" rx="12" fill="#f8efe3" stroke="#c8a381" stroke-dasharray="6 4"/>
+  <text x="610" y="108" fill="#6e4b30" font-size="22" font-weight="650">Global coordinator</text>
+  <g fill="#6e4b30" font-size="17">
+    <text x="610" y="138">Optional · read-only · sync or async</text>
+    <text x="610" y="167">Cross-group sources or assignments,</text>
+    <text x="610" y="191">high cost or major conflicts</text>
   </g>
-  <rect x="632" y="296" width="112" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
-  <rect x="818" y="296" width="150" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
-  <g text-anchor="middle" font-size="17" font-weight="600" fill="#395f77">
-    <text x="688" y="326">Task B1</text>
-    <text x="893" y="326" font-size="16">Synthesis B2</text>
+  <g stroke="#587667" stroke-width="1.8" fill="none" marker-end="url(#arrow)">
+    <path d="M445 122H579"/>
+    <path d="M579 181H445"/>
+    <path d="M170 212V259"/>
+    <path d="M728 265V218"/>
   </g>
-
-  <g fill="#9d5328" text-anchor="middle" font-size="14" font-weight="600">
-    <text x="224" y="313">P2P</text>
-    <text x="781" y="313">P2P</text>
-  </g>
-  <g fill="none" stroke="#9d5328" stroke-width="1.7" marker-start="url(#peer)" marker-end="url(#peer)">
-    <path d="M194 326H254"/>
-    <path d="M756 326H806"/>
-  </g>
-  <g font-size="16" text-anchor="middle">
-    <text x="224" y="376" fill="#245846">Board · local and imported reports</text>
-    <text x="800" y="376" fill="#395f77">Board · local and imported reports</text>
-  </g>
-
-  <!-- One request, two requesters and one owner. The message path uses task IDs. -->
-  <path d="M56 397H392 M632 397H968" stroke="#cfd6cb"/>
-  <path d="M56 452H392 M632 452H968 M56 507H392 M632 507H968 M56 562H392 M632 562H968" stroke="#e4e8e0"/>
-  <g fill="#6e4b30" text-anchor="middle">
-    <text x="512" y="305" font-size="17" font-weight="650">Cross-group</text>
-    <text x="512" y="328" font-size="17" font-weight="650">requests</text>
-    <rect x="422" y="347" width="180" height="32" rx="6" fill="#f8efe3" stroke="#d7c6b2"/>
-    <text x="512" y="368" font-size="14" font-family="monospace">group_requests=true</text>
-  </g>
-  <g fill="#9d5328" text-anchor="middle" font-size="16" font-weight="650">
-    <text x="512" y="422">1 · Request</text>
-    <text x="512" y="477">2 · Claim</text>
-    <text x="512" y="532">3 · Direct P2P</text>
-    <text x="512" y="600">4 · Result</text>
-  </g>
-  <g fill="none" stroke="#9d5328" stroke-width="1.8" marker-end="url(#peer)">
-    <path d="M425 434H599"/>
-    <path d="M599 489H425"/>
-    <path d="M425 544H599" marker-start="url(#peer)"/>
-    <path d="M599 612H425"/>
-  </g>
-  <g fill="#245846" font-size="16">
-    <text x="56" y="431">A1 and A2 send the same key and text.</text>
-    <text x="56" y="486">Both requesters see B1 as the owner.</text>
-    <text x="56" y="541">A2 asks B1 about the weight layout.</text>
-    <text x="56" y="599">A1 and A2 get a short reply, report ID,</text>
-    <text x="56" y="623">commit and evaluation status.</text>
-  </g>
-  <g fill="#395f77" font-size="16">
-    <text x="632" y="431">One request enters the group inbox.</text>
-    <text x="632" y="486">B1 becomes the sole request owner.</text>
-    <text x="632" y="541">B1 tags its reply with the request ID.</text>
-    <text x="632" y="599">B1 links its published report.</text>
-    <text x="632" y="623">Full reports require a separate import.</text>
+  <g font-size="16" fill="#415d4e">
+    <text x="512" y="110" text-anchor="middle">Escalations</text>
+    <text x="512" y="169" text-anchor="middle">Proposals</text>
+    <text x="184" y="244">HMZ state</text>
+    <text x="742" y="244">Full index</text>
   </g>
 
   <!-- Both dashboards and scheduling decisions use the persisted search state. -->
-  <path d="M224 651V688" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <path d="M800 651V688" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <path d="M224 670H800" stroke="#718479" stroke-width="1.8"/>
-  <rect x="36" y="694" width="357" height="121" rx="12" fill="#f8efe3" stroke="#d7c6b2"/>
-  <text x="57" y="746" font-size="20" font-weight="650" fill="#6e4b30">Independent evaluator</text>
-  <text x="57" y="777" font-size="16" fill="#725b47">Optional · checks each candidate</text>
-  <path d="M399 759H505" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <text x="452" y="747" text-anchor="middle" font-size="15" fill="#526557">Receipts</text>
-  <rect x="511" y="694" width="477" height="121" rx="12" fill="#edf3e9" stroke="#b7cdbc"/>
-  <text x="533" y="730" font-size="20" font-weight="650" fill="#245846">One HMZ state · three dashboard views</text>
-  <g font-size="17" fill="#245846" text-anchor="middle">
-    <text x="572" y="781">Global</text>
-    <text x="754" y="781">Component</text>
-    <text x="916" y="781">Group</text>
+  <rect x="36" y="265" width="952" height="84" rx="12" fill="#245846"/>
+  <text x="58" y="302" fill="#fffdf6" font-size="24" font-weight="700">Global dashboard</text>
+  <text x="58" y="329" fill="#e3ede2" font-size="16">Groups by component</text>
+  <path d="M361 281V333" stroke="#75998a" stroke-width="1.5"/>
+  <g fill="#fffdf6" font-size="17">
+    <text x="392" y="301">Group activity · best valid scores · report IDs · request counts</text>
+    <text x="392" y="328">Worker digest includes optional notes and contradiction counts.</text>
   </g>
-  <path d="M622 775H687" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
-  <path d="M820 775H871" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
+  <g stroke="#587667" stroke-width="1.8" fill="none" marker-end="url(#arrow)">
+    <path d="M70 405V355"/>
+    <path d="M212 349V399"/>
+    <path d="M646 405V355"/>
+    <path d="M788 349V399"/>
+  </g>
+  <g font-size="16" fill="#415d4e">
+    <text x="84" y="383">Rollups</text>
+    <text x="226" y="383">Digest on demand</text>
+    <text x="660" y="383">Rollups</text>
+    <text x="802" y="383">Digest on demand</text>
+  </g>
+
+  <!-- Synthesis is a proposal from ordinary workers, never a mandatory stage. -->
+  <rect x="36" y="405" width="376" height="419" rx="12" fill="#fffdf7" stroke="#b7cdbc"/>
+  <rect x="612" y="405" width="376" height="419" rx="12" fill="#fffdf7" stroke="#becfdb"/>
+  <g text-anchor="middle" fill="#245846">
+    <text x="224" y="439" font-weight="650" font-size="21">Group A dashboard</text>
+    <text x="224" y="465" font-size="16">Local and imported reports</text>
+    <rect x="56" y="484" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
+    <rect x="266" y="484" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
+    <text x="119" y="514" font-size="17" font-weight="600">Task A1</text>
+    <text x="329" y="514" font-size="17" font-weight="600">Task A2</text>
+    <text x="224" y="561" font-size="16">Workers can propose local synthesis.</text>
+  </g>
+  <g text-anchor="middle" fill="#395f77">
+    <text x="800" y="439" font-weight="650" font-size="21">Group B dashboard</text>
+    <text x="800" y="465" font-size="16">Local and imported reports</text>
+    <rect x="632" y="484" width="126" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
+    <rect x="842" y="484" width="126" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
+    <text x="695" y="514" font-size="17" font-weight="600">Task B1</text>
+    <text x="905" y="514" font-size="17" font-weight="600">Task B2</text>
+    <text x="800" y="561" font-size="16">Workers can propose local synthesis.</text>
+  </g>
+  <g fill="#9d5328" text-anchor="middle" font-size="14" font-weight="600">
+    <text x="224" y="501">P2P</text>
+    <text x="800" y="501">P2P</text>
+  </g>
+  <g fill="none" stroke="#9d5328" stroke-width="1.7" marker-start="url(#peer)" marker-end="url(#peer)">
+    <path d="M194 514H254"/>
+    <path d="M770 514H830"/>
+  </g>
+
+  <!-- Requests use the task inbox, independently of the policy. -->
+  <path d="M56 581H392 M632 581H968" stroke="#cfd6cb"/>
+  <path d="M56 636H392 M632 636H968 M56 691H392 M632 691H968 M56 746H392 M632 746H968" stroke="#e4e8e0"/>
+  <g fill="#6e4b30" text-anchor="middle">
+    <text x="512" y="457" font-size="18" font-weight="650">Cross-group</text>
+    <text x="512" y="481" font-size="18" font-weight="650">requests</text>
+    <text x="512" y="512" font-size="15">No coordinator</text>
+    <text x="512" y="533" font-size="15">call needed</text>
+  </g>
+  <g fill="#9d5328" text-anchor="middle" font-size="16" font-weight="650">
+    <text x="512" y="606">1 · Request</text>
+    <text x="512" y="661">2 · Claim</text>
+    <text x="512" y="716">3 · Scoped P2P</text>
+    <text x="512" y="778">4 · Result</text>
+  </g>
+  <g fill="none" stroke="#9d5328" stroke-width="1.8" marker-end="url(#peer)">
+    <path d="M425 618H599"/>
+    <path d="M599 673H425"/>
+    <path d="M425 728H599" marker-start="url(#peer)"/>
+    <path d="M599 790H425"/>
+  </g>
+  <g fill="#245846" font-size="16">
+    <text x="56" y="615">A1 and A2 send the same key and text.</text>
+    <text x="56" y="670">A1 and A2 see who claimed the request.</text>
+    <text x="56" y="725">A2 asks B1 about the weight layout.</text>
+    <text x="56" y="779">A1 and A2 get a short reply, report ID,</text>
+    <text x="56" y="802">commit and evaluation status.</text>
+  </g>
+  <g fill="#395f77" font-size="16">
+    <text x="632" y="615">One request enters the group inbox.</text>
+    <text x="632" y="670">B1 becomes the sole request owner.</text>
+    <text x="632" y="725">B1 tags its reply with the request ID.</text>
+    <text x="632" y="779">B1 returns a short answer.</text>
+    <text x="632" y="802">Full reports require a separate import.</text>
+  </g>
+
+  <rect x="36" y="844" width="952" height="58" rx="12" fill="#edf3e9" stroke="#b7cdbc"/>
+  <text x="58" y="880" fill="#245846" font-size="18" font-weight="650">Independent evaluator</text>
+  <text x="308" y="880" fill="#415d4e" font-size="16">Optional · checks each candidate and records a receipt for that commit.</text>
 </svg>
