@@ -140,6 +140,14 @@ one label grants no access to another group's reports. Workers can send short
 unicast hints directly without invoking the coordinator. To reuse a cross-group
 result as evidence, the controller still imports the exact report ID.
 
+When a worker knows which group maintains an interface but lacks a contact, it can
+[ask that group](SHARING.md#cross-group-requests). An existing task claims the edit.
+The requesters and owner can then talk directly, and the owner links the outcome
+to a published discovery. This uses the worker lease, HMZ state and the normal
+evaluator. The coordinator can concentrate on decisions that change the search.
+A claim allocates responsibility for one request. Other tasks may still modify
+overlapping code in their own worktrees.
+
 For example, 100 workers each broadcasting one update to all others would imply
 9,900 recipient deliveries. Twenty groups of five would imply 400 local deliveries
 under the same broadcast assumption. A dashboard has no inherent broadcast cost.
@@ -291,7 +299,7 @@ not substitutes for this comparison.
    and attempt limits, ready-task priority, pause and resume. Default single-group parameters
    preserve existing saved-run contracts.
 4. **Team coordination — implemented.** Per-group writer selection, optional synthesis
-   specialization, hierarchical dashboards, directed messages and opt-in asynchronous
+   specialization, hierarchical dashboards, claimable group requests, directed messages and opt-in asynchronous
    policy calls share the same task IDs and controller.
 5. **Adapters — next.** Add resource-aware executors where a task needs them.
    AND/OR proof obligations would need

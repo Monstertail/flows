@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="614" viewBox="0 0 1024 614" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="848" viewBox="0 0 1024 848" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
   <title id="title">Braid architecture</title>
-  <desc id="desc">One Python controller schedules parallel groups. An optional read-only coordinator can propose changes in the background. Workers can share a model or use a separate synthesis worker. Each group has a shared board and targeted task messages. Cross-group messaging is opt-in. The optional independent evaluator measures candidates. Reports and evaluation receipts feed the same durable HMZ state used for scheduling and hierarchical dashboards.</desc>
+  <desc id="desc">The Python controller schedules parallel workers and imports reports. An optional coordinator proposes changes asynchronously. Each group has a board and directed task messages. With group requests enabled, A1 and A2 send the same key and text to Group B. One task, B1, claims the request. The request ID lets each requester message the current owner directly during the claim. B1 returns a short reply referencing its published report to both requesters. Full reports require a separate import. An optional evaluator supplies receipts. The same HMZ state drives scheduling and hierarchical dashboards.</desc>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0L7 3.5L0 7Z" fill="#718479"/></marker>
     <marker id="peer" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0L6 3L0 6Z" fill="#9d5328"/></marker>
   </defs>
-  <rect x="1" y="1" width="1022" height="612" rx="16" fill="#fbfaf5" stroke="#cfd6cb"/>
+  <rect x="1" y="1" width="1022" height="846" rx="16" fill="#fbfaf5" stroke="#cfd6cb"/>
   <text x="36" y="44" fill="#245846" font-size="26" font-weight="700">Braid · Parallel exploration</text>
   <text x="36" y="72" fill="#526557" font-size="16">Use one model across roles or bind separate models for coordination and synthesis.</text>
 
@@ -18,59 +18,96 @@
   <rect x="634" y="98" width="354" height="92" rx="12" fill="#edf3e9" stroke="#adc8b5" stroke-dasharray="6 4"/>
   <text x="656" y="136" fill="#245846" font-size="21" font-weight="650">Read-only coordinator</text>
   <text x="656" y="164" fill="#415d4e" font-size="16">Optional · can run asynchronously</text>
-  <path d="M249 190V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <path d="M249 215H775V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M224 190V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M224 215H800V239" fill="none" stroke="#718479" stroke-width="1.8" marker-end="url(#arrow)"/>
 
   <!-- Tasks are the stable addresses even when worker sessions change. -->
-  <rect x="36" y="245" width="426" height="172" rx="12" fill="#fffdf7" stroke="#b7cdbc"/>
+  <rect x="36" y="245" width="376" height="406" rx="12" fill="#fffdf7" stroke="#b7cdbc"/>
   <text x="56" y="278" fill="#245846" font-weight="650" font-size="21">Group A</text>
-  <rect x="56" y="296" width="146" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
-  <rect x="296" y="296" width="146" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
+  <rect x="56" y="296" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
+  <rect x="266" y="296" width="126" height="48" rx="8" fill="#edf3e9" stroke="#c5d6c7"/>
   <g text-anchor="middle" font-size="17" font-weight="600" fill="#245846">
-    <text x="129" y="326">Worker A1</text>
-    <text x="369" y="326">Worker A2</text>
+    <text x="119" y="326">Task A1</text>
+    <text x="329" y="326">Task A2</text>
   </g>
-  <rect x="562" y="245" width="426" height="172" rx="12" fill="#fffdf7" stroke="#becfdb"/>
-  <text x="582" y="278" fill="#395f77" font-weight="650" font-size="21">Group B</text>
-  <rect x="582" y="296" width="125" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
-  <rect x="789" y="296" width="179" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
+  <rect x="612" y="245" width="376" height="406" rx="12" fill="#fffdf7" stroke="#becfdb"/>
+  <text x="632" y="278" fill="#395f77" font-weight="650" font-size="21">Group B</text>
+  <g font-size="15" text-anchor="end" fill="#526557">
+    <text x="392" y="277">Parallel workers</text>
+    <text x="968" y="277">Parallel workers</text>
+  </g>
+  <rect x="632" y="296" width="112" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
+  <rect x="818" y="296" width="150" height="48" rx="8" fill="#edf2f5" stroke="#c7d4de"/>
   <g text-anchor="middle" font-size="17" font-weight="600" fill="#395f77">
-    <text x="644" y="326">Worker B1</text>
-    <text x="879" y="326" font-size="16">Synthesis worker</text>
+    <text x="688" y="326">Task B1</text>
+    <text x="893" y="326" font-size="16">Synthesis B2</text>
   </g>
 
   <g fill="#9d5328" text-anchor="middle" font-size="14" font-weight="600">
-    <text x="249" y="313">P2P</text>
-    <text x="748" y="313">P2P</text>
-    <text x="512" y="313">Opt-in P2P</text>
+    <text x="224" y="313">P2P</text>
+    <text x="781" y="313">P2P</text>
   </g>
   <g fill="none" stroke="#9d5328" stroke-width="1.7" marker-start="url(#peer)" marker-end="url(#peer)">
-    <path d="M214 326H284"/>
-    <path d="M719 326H777"/>
-    <path d="M469 326H555" stroke-dasharray="5 4"/>
+    <path d="M194 326H254"/>
+    <path d="M756 326H806"/>
   </g>
-  <path d="M56 362H442 M582 362H968" stroke="#d9ded6"/>
   <g font-size="16" text-anchor="middle">
-    <text x="249" y="395" fill="#245846">Shared board · local and imported reports</text>
-    <text x="775" y="395" fill="#395f77">Shared board · local and imported reports</text>
+    <text x="224" y="376" fill="#245846">Board · local and imported reports</text>
+    <text x="800" y="376" fill="#395f77">Board · local and imported reports</text>
+  </g>
+
+  <!-- One request, two requesters and one owner. The message path uses task IDs. -->
+  <path d="M56 397H392 M632 397H968" stroke="#cfd6cb"/>
+  <path d="M56 452H392 M632 452H968 M56 507H392 M632 507H968 M56 562H392 M632 562H968" stroke="#e4e8e0"/>
+  <g fill="#6e4b30" text-anchor="middle">
+    <text x="512" y="305" font-size="17" font-weight="650">Cross-group</text>
+    <text x="512" y="328" font-size="17" font-weight="650">requests</text>
+    <rect x="422" y="347" width="180" height="32" rx="6" fill="#f8efe3" stroke="#d7c6b2"/>
+    <text x="512" y="368" font-size="14" font-family="monospace">group_requests=true</text>
+  </g>
+  <g fill="#9d5328" text-anchor="middle" font-size="16" font-weight="650">
+    <text x="512" y="422">1 · Request</text>
+    <text x="512" y="477">2 · Claim</text>
+    <text x="512" y="532">3 · Direct P2P</text>
+    <text x="512" y="600">4 · Result</text>
+  </g>
+  <g fill="none" stroke="#9d5328" stroke-width="1.8" marker-end="url(#peer)">
+    <path d="M425 434H599"/>
+    <path d="M599 489H425"/>
+    <path d="M425 544H599" marker-start="url(#peer)"/>
+    <path d="M599 612H425"/>
+  </g>
+  <g fill="#245846" font-size="16">
+    <text x="56" y="431">A1 and A2 send the same key and text.</text>
+    <text x="56" y="486">Both requesters see B1 as the owner.</text>
+    <text x="56" y="541">A2 asks B1 about the weight layout.</text>
+    <text x="56" y="599">A1 and A2 get a short reply, report ID,</text>
+    <text x="56" y="623">commit and evaluation status.</text>
+  </g>
+  <g fill="#395f77" font-size="16">
+    <text x="632" y="431">One request enters the group inbox.</text>
+    <text x="632" y="486">B1 becomes the sole request owner.</text>
+    <text x="632" y="541">B1 tags its reply with the request ID.</text>
+    <text x="632" y="599">B1 links its published report.</text>
+    <text x="632" y="623">Full reports require a separate import.</text>
   </g>
 
   <!-- Both dashboards and scheduling decisions use the persisted search state. -->
-  <path d="M249 417V454" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <path d="M775 417V454" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <path d="M249 436H775" stroke="#718479" stroke-width="1.8"/>
-  <rect x="36" y="460" width="357" height="121" rx="12" fill="#f8efe3" stroke="#d7c6b2"/>
-  <text x="57" y="512" font-size="20" font-weight="650" fill="#6e4b30">Independent evaluator</text>
-  <text x="57" y="543" font-size="16" fill="#725b47">Optional · checks each candidate</text>
-  <path d="M399 525H505" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <text x="452" y="513" text-anchor="middle" font-size="15" fill="#526557">Receipts</text>
-  <rect x="511" y="460" width="477" height="121" rx="12" fill="#edf3e9" stroke="#b7cdbc"/>
-  <text x="533" y="496" font-size="20" font-weight="650" fill="#245846">One HMZ state · three dashboard views</text>
+  <path d="M224 651V688" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+  <path d="M800 651V688" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+  <path d="M224 670H800" stroke="#718479" stroke-width="1.8"/>
+  <rect x="36" y="694" width="357" height="121" rx="12" fill="#f8efe3" stroke="#d7c6b2"/>
+  <text x="57" y="746" font-size="20" font-weight="650" fill="#6e4b30">Independent evaluator</text>
+  <text x="57" y="777" font-size="16" fill="#725b47">Optional · checks each candidate</text>
+  <path d="M399 759H505" stroke="#718479" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+  <text x="452" y="747" text-anchor="middle" font-size="15" fill="#526557">Receipts</text>
+  <rect x="511" y="694" width="477" height="121" rx="12" fill="#edf3e9" stroke="#b7cdbc"/>
+  <text x="533" y="730" font-size="20" font-weight="650" fill="#245846">One HMZ state · three dashboard views</text>
   <g font-size="17" fill="#245846" text-anchor="middle">
-    <text x="572" y="547">Global</text>
-    <text x="754" y="547">Component</text>
-    <text x="916" y="547">Group</text>
+    <text x="572" y="781">Global</text>
+    <text x="754" y="781">Component</text>
+    <text x="916" y="781">Group</text>
   </g>
-  <path d="M622 541H687" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
-  <path d="M820 541H871" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
+  <path d="M622 775H687" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
+  <path d="M820 775H871" stroke="#718479" stroke-width="1.7" fill="none" marker-end="url(#arrow)"/>
 </svg>

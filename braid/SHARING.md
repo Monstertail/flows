@@ -13,7 +13,7 @@ is required.
 | --- | --- |
 | HMZ resumable state | Reports, exact delivery sets, task leases and decisions survive interruption. |
 | HMZ shell/file environments | Expose a self-contained, read-only query helper to existing worker/executor bindings. |
-| HMZ `FakeCli` and `FakeCommand` | Run live task-mail commands inside the flow on shell-capable built-in worker sessions. |
+| HMZ `FakeCli` and `FakeCommand` | Run task mail, request and claim commands on the controller loop using the worker’s current lease. |
 | HMZ worktrees and existing Git/evaluator adapter | Keep candidate code and independent measurement evidence separate from claims. |
 | PFC unread/acknowledgement contract | Offer bounded batches; acknowledge only after the receiving attempt successfully publishes; retry without consuming omitted items. |
 | Hub search-then-read interaction | Locate a discovery using a compact card, then expand its exact source record. |
@@ -113,6 +113,139 @@ braid-peer send --lease "$LEASE" --client-id answer1 --to-task task-1 --reply-to
   remain in trusted HMZ state. Model sessions and tool logs may contain messages.
   Worktrees and commands share a host. Use trusted collaborators and keep secrets out
   of messages. An agent could repeat the text in its own output.
+
+## Cross-group requests
+
+Enable `group_requests=true` with `group_count>=2` and peer messaging enabled.
+Keep `peer_scope=group` to open only the routes created by a claim. With
+`peer_scope=global`, ordinary untagged messages can already cross groups.
+Tagged messages always require an active claim and matching participants.
+
+### Live worker walkthrough
+
+Each shell-capable worker uses **its own** temporary lease from the current prompt.
+Substitute the returned request ID for `$RID`. The example assumes an attention
+task named `task-1` and a packing group named `group-2`.
+
+1. The requester selects the group and posts once. Include the relevant version
+   and test conditions so another task can tell whether the result applies.
+
+   ```sh
+   braid-peer groups --lease "$LEASE"
+   braid-peer request --lease "$LEASE" --to-group group-2 --key wo_a.tp2.h3.v1 \
+     --text 'Check a 16x16 packed wo_a layout for TP2 h3 on base aa5e558.'
+   ```
+
+2. A task in the packing group lists open work, takes responsibility, then
+   reads the ticket to find its requesters. A racing task that loses the claim
+   should continue its own work.
+
+   ```sh
+   braid-peer requests --lease "$LEASE"
+   braid-peer claim --lease "$LEASE" --request-id "$RID"
+   braid-peer requests --lease "$LEASE"
+   braid-peer send --lease "$LEASE" --to-task task-1 --client-id align1 \
+     --request-id "$RID" --text 'Can the reader use 16-byte aligned loads?'
+   ```
+
+3. The requester polls `braid-peer inbox` or reads its next `PEER INBOX`.
+   Take `$OWNER` and `$MSG` from the incoming message's `from_task` and `id`.
+   Replies must match the original message’s request ID.
+
+   ```sh
+   braid-peer send --lease "$LEASE" --to-task "$OWNER" --client-id answer1 \
+     --reply-to "$MSG" --request-id "$RID" --text 'Yes, including the h3 tail.'
+   ```
+
+4. The owner returns a `TurnReport` with a `request_results` entry. For
+   example, replace this illustrative ID with the ID from step 1.
+
+   ```json
+   {
+     "status": "complete",
+     "summary": "Tested the layout and reader together on h3.",
+     "request_results": [{
+       "request_id": "req-0123456789abcdef0123456789abcdef",
+       "text": "The tail still needs a separate load. Keep the original layout."
+     }]
+   }
+   ```
+
+   Only publication closes the ticket. The answer can report a negative finding.
+   Each requester can inspect `result` using `braid-peer requests --lease "$LEASE"`.
+   The controller supplies `report_id`, `commit`, `valid` and `score` from that
+   specific discovery. Without evaluation both measurement fields are null.
+   Failed validation sets `valid=false` and leaves the score null. The text
+   itself is a worker claim. Resolving a request never promotes a candidate.
+
+### Report-only workers and custom executors
+
+LiteLLM workers and compatible HMZ executors use the same state transitions
+at publication. A turn receives `GROUP DIRECTORY`, `GROUP REQUESTS` and
+`PEER INBOX`. All action fields are optional lists on `TurnReport`.
+
+| Field | Elements | When to send |
+| --- | --- | --- |
+| `requests` | `{to_group, key, text}` | Ask another group. Up to four in a report. |
+| `claim_requests` | One ticket ID | Return `status="continue"`. On the next turn verify `owner` equals your task ID before doing the shared edit. |
+| `messages` | `{to_task, request_id, text, reply_to?}` | Exchange hints while the claim is active. The ordinary peer limits apply. |
+| `release_requests` | One ticket ID | Hand unfinished work back to the group. |
+| `request_results` | One `{request_id, text}` | Return the answer to every requester. Use this field for the final response. |
+
+For example, the requester can publish the following turn without a shell.
+
+```json
+{
+  "status": "continue",
+  "summary": "Investigating the reader while packing is checked.",
+  "requests": [{
+    "to_group": "group-2",
+    "key": "wo_a.tp2.h3.v1",
+    "text": "Check a 16x16 packed wo_a layout for TP2 h3 on base aa5e558."
+  }]
+}
+```
+
+The controller resolves an existing claim first, then handles posts, releases,
+new claims and peer notes in that order. A report cannot both acquire a new
+claim and answer it. A live claim is already effective before the report.
+A rejected action leaves the discovery intact and emits `request_rejected`.
+Request fields and private messages are stripped before policy, review and publication.
+
+### Ownership, recovery and limits
+
+- **Identity.** Within a run the target group and versioned key identify a ticket.
+  Use 1–64 letters from the ASCII alphabet, digits, dots, underscores, colons or
+  hyphens. Request and answer text each allow 1–512 characters and must contain
+  non-whitespace. An exact retry has no additional effect. A new sender posting
+  the same text joins even after resolution. Different text under the same key
+  is rejected. Use a new key when changing the experiment. There is no semantic
+  matching or automatic code merge.
+- **Claim.** The controller checks the task and turn lease in the same synchronous
+  HMZ callback that assigns ownership. Only a member of the target group can claim.
+  One task can own one open claim. A continuing task keeps its claim across model
+  rotation. Use `braid-peer release --lease "$LEASE" --request-id "$RID"` to give it up.
+  Failure, interruption, pause or terminal exit releases an unfinished claim.
+  Closing that channel expires pending hints. A new owner receives no prior private
+  conversation. Include the essential context in the request itself.
+- **Delivery.** One result lives on the ticket in HMZ state. A requester can poll
+  it or receive it on a later dispatch. Only publication of the receiving attempt
+  acknowledges that prompt delivery. After a failed attempt the result is offered
+  again. Live polling is read-only. Resolved history remains available via the CLI.
+  No extra task is created, no finished task is restarted, and no GPU or model
+  budget is reserved for waiting. A group with no remaining workers can leave a
+  request unanswered.
+- **Bounds.** At most four outstanding requests per sender and 32 unresolved tickets
+  per target group. Each page has up to eight cards, with the current claim first,
+  then outbound requests, unread results and open work. The owner sees requester IDs.
+  `groups` lists up to 64 other group IDs and component labels. Both commands accept
+  `--offset N`. Prompt cards have separate limits from the discovery context.
+- **Visibility.** Group dashboards expose ticket metadata to participating groups.
+  The operator can follow requesters, owners and reports in the HTML dashboard.
+  The global catalog includes routing metadata and the global dashboard counts
+  each state. Request keys, bodies, private hints and short answers stay out of
+  these projections. An ID in a card does not grant access to another group's
+  catalog. Report sharing still uses an explicit controller import.
 
 ## Context selection
 

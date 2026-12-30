@@ -10,6 +10,16 @@ from collections import Counter
 from itertools import islice
 from typing import Literal
 
+from braid_requests import (
+    MAX_OPEN,
+    MAX_OUTGOING,
+    PAGE_SIZE,
+    GroupRequest,
+    RequestID,
+    RequestResult,
+    RequestTicket,
+    ReturnedResult,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -35,12 +45,17 @@ class Limits(Record):
     max_turns_per_task: int = Field(default=3, ge=1)
     max_total_tasks: int | None = Field(default=None, ge=1)
     rotation: Literal["none", "alternate"] = "none"
+    group_requests: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     peer_scope: Literal["off", "group", "global"] = "group"
     peer_inbox_limit: int = Field(default=8, ge=1, le=32)
     max_peer_messages_per_turn: int = Field(default=8, ge=1, le=16)
 
     @model_validator(mode="after")
     def valid_capacity(self) -> Limits:
+        if self.group_requests and (self.group_count < 2 or self.peer_scope == "off"):
+            raise ValueError(
+                "group_requests requires multiple groups and peer messaging"
+            )
         if self.group_count > self.initial_workers:
             raise ValueError("group_count exceeds initial_workers")
         if self.initial_workers > self.max_queued_tasks:
@@ -71,6 +86,7 @@ class PeerMessage(Record):
 
     to_task: str = Field(min_length=1, max_length=128)
     text: str = Field(min_length=1, max_length=512)
+    request_id: RequestID | None = Field(default=None, exclude_if=lambda id: id is None)
     reply_to: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
@@ -96,6 +112,20 @@ class TurnReport(Record):
     proposals: list[Proposal] = Field(default_factory=list, max_length=16)
     messages: list[PeerMessage] = Field(
         default_factory=list, max_length=16, exclude_if=lambda notes: not notes
+    )
+    requests: list[GroupRequest] = Field(
+        default_factory=list,
+        max_length=MAX_OUTGOING,
+        exclude_if=lambda items: not items,
+    )
+    claim_requests: list[RequestID] = Field(
+        default_factory=list, max_length=1, exclude_if=lambda items: not items
+    )
+    release_requests: list[RequestID] = Field(
+        default_factory=list, max_length=1, exclude_if=lambda items: not items
+    )
+    request_results: list[RequestResult] = Field(
+        default_factory=list, max_length=1, exclude_if=lambda items: not items
     )
     # Reported conditions and attributions, not evaluator-certified facts.
     scope: dict[str, str] = Field(default_factory=dict, max_length=16)
@@ -258,6 +288,9 @@ class SearchState(Record):
     decision_attempts: dict[str, int] = Field(default_factory=dict)
     context_records: dict[str, ContextRecord] = Field(default_factory=dict)
     delivered: dict[str, list[str]] = Field(default_factory=dict)
+    requests: dict[str, RequestTicket] = Field(
+        default_factory=dict, exclude_if=lambda tickets: not tickets
+    )
     peer_messages: dict[str, PeerDelivery] = Field(default_factory=dict)
     peer_offers: dict[str, list[str]] = Field(default_factory=dict)
     events: list[dict[str, str | int]] = Field(default_factory=list)
@@ -299,6 +332,15 @@ class SearchState(Record):
             task = self.tasks.get(discovery.task_id)
             if task is None or discovery.origin_group_id != task.group_id:
                 raise ValueError("discovery origin does not match its task group")
+            if any(
+                (
+                    discovery.report.requests,
+                    discovery.report.claim_requests,
+                    discovery.report.release_requests,
+                    discovery.report.request_results,
+                )
+            ):
+                raise ValueError("private requests cannot be published in a discovery")
             if discovery.report.messages:
                 raise ValueError("peer messages cannot be published in a discovery")
         for sources in self.imports.values():
@@ -307,6 +349,242 @@ class SearchState(Record):
             ):
                 raise ValueError("unknown or duplicate imported report")
         return self
+
+    @model_validator(mode="after")
+    def restore_requests(self) -> SearchState:
+        if self.requests and not self.limits.group_requests:
+            raise ValueError("requests are disabled")
+        owners: set[str] = set()
+        open_by_group: Counter[str] = Counter()
+        outgoing: Counter[str] = Counter()
+        for ident, ticket in self.requests.items():
+            group = ticket.to_group
+            if (
+                ident != ticket.id
+                or ident != ticket.identity(self.run_id)
+                or group not in self.groups
+                or any(
+                    i not in self.tasks or self.tasks[i].group_id == group
+                    for i in ticket.requesters
+                )
+                or any(
+                    i not in self.tasks or self.tasks[i].group_id != group
+                    for i in ticket.claimants
+                )
+            ):
+                raise ValueError("invalid request route")
+            if ticket.result is not None:
+                report = self.reports.get(ticket.result.report_id)
+                if report is None or report.task_id != ticket.owner:
+                    raise ValueError("invalid request result")
+                for requester, attempt in ticket.offered.items():
+                    if self._peer_attempt_owner(attempt) != requester:
+                        raise ValueError("invalid result offer")
+            else:
+                open_by_group[group] += 1
+                outgoing.update(ticket.requesters)
+                if ticket.owner:
+                    task = self.tasks[ticket.owner]
+                    if task.status not in ("ready", "running") or task.id in owners:
+                        raise ValueError("invalid request owner")
+                    owners.add(task.id)
+        if (
+            max(open_by_group.values(), default=0) > MAX_OPEN
+            or max(outgoing.values(), default=0) > MAX_OUTGOING
+        ):
+            raise ValueError("too many outstanding requests")
+        return self
+
+    def _request_actor(self, task_id: str, generation: int) -> Task:
+        task = self._check_lease(task_id, generation)
+        if not self.limits.group_requests:
+            raise ValueError("group requests disabled")
+        return task
+
+    def post_request(self, task_id: str, generation: int, request: GroupRequest) -> str:
+        """One write per target/key. A retry or a late join reuses the same result."""
+        task = self._request_actor(task_id, generation)
+        if request.to_group not in self.groups or request.to_group == task.group_id:
+            raise ValueError("expected another configured group")
+        ident = request.identity(self.run_id)
+        ticket = self.requests.get(ident)
+        if ticket:
+            if ticket.text != request.text:
+                raise ValueError("request key reused for a different question")
+            if task_id in ticket.requesters:
+                return ident
+        if (not ticket or not ticket.result) and sum(
+            task_id in t.requesters and not t.result for t in self.requests.values()
+        ) >= MAX_OUTGOING:
+            raise ValueError("too many outstanding requests")
+        if ticket:
+            ticket.requesters.append(task_id)
+            action = "request_joined"
+        else:
+            if (
+                sum(
+                    t.to_group == request.to_group and not t.result
+                    for t in self.requests.values()
+                )
+                >= MAX_OPEN
+            ):
+                raise ValueError("target request queue full")
+            self.requests[ident] = RequestTicket(
+                id=ident, requesters=[task_id], **request.model_dump()
+            )
+            action = "request_posted"
+        self.event(action, request=ident, task=task_id, group=request.to_group)
+        return ident
+
+    def _owned_request(self, task_id: str) -> RequestTicket | None:
+        return next(
+            (t for t in self.requests.values() if t.owner == task_id and not t.result),
+            None,
+        )
+
+    def claim_request(self, task_id: str, generation: int, request_id: str) -> None:
+        """Controller callbacks never suspend between checking and taking a claim."""
+        task = self._request_actor(task_id, generation)
+        ticket = self.requests.get(request_id)
+        if not ticket or ticket.to_group != task.group_id or ticket.result:
+            raise ValueError("request unavailable")
+        if ticket.owner == task_id:
+            return
+        if ticket.owner:
+            raise ValueError("request already claimed")
+        if self._owned_request(task_id):
+            raise ValueError("release or resolve the current claim first")
+        ticket.owner = task_id
+        if task_id not in ticket.claimants:
+            ticket.claimants.append(task_id)
+        self.event("request_claimed", request=request_id, task=task_id)
+
+    def release_request(self, task_id: str, generation: int, request_id: str) -> None:
+        self._request_actor(task_id, generation)
+        ticket = self._owned_request(task_id)
+        if not ticket or ticket.id != request_id:
+            raise ValueError("request not held by this task")
+        self._release_claim(task_id)
+
+    def _release_claim(self, task_id: str) -> None:
+        if self.limits.group_requests and (ticket := self._owned_request(task_id)):
+            self._close_request_route(ticket)
+            ticket.owner = None
+            self.event("request_released", request=ticket.id, task=task_id)
+
+    def _close_request_route(self, ticket: RequestTicket) -> None:
+        """Withdraw unacknowledged hints when a claim ends, including on recovery."""
+        assert ticket.owner is not None
+        for recipient in (ticket.owner, *ticket.requesters):
+            inbox = self._inboxes.get(recipient)
+            if not inbox:
+                continue
+            task = self.tasks[recipient]
+            offered = self.peer_offers.get(f"{task.id}:{task.turns}", [])
+            for ident in inbox.copy():
+                note = self.peer_messages[ident]
+                if note.request_id != ticket.id:
+                    continue
+                note.expired = True
+                inbox.remove(ident)
+                if ident in offered:
+                    offered.remove(ident)
+                self.event("peer_expired", task=recipient, message=ident)
+            if not inbox:
+                del self._inboxes[recipient]
+
+    def request_view(
+        self, task_id: str, generation: int, *, offset: int = 0, offer: bool = False
+    ) -> list[dict[str, JsonValue]]:
+        """Scoped private view. Re-offer a result until a recipient publishes."""
+        task = self._request_actor(task_id, generation)
+        if offset < 0:
+            raise ValueError("negative request offset")
+        owned, outgoing, results, incoming, archive = [], [], [], [], []
+        for ticket in self.requests.values():
+            if ticket.result:
+                if task_id not in ticket.requesters:
+                    continue
+                if ticket.offered.get(task_id) in self.reports:
+                    if not offer:
+                        archive.append(ticket)
+                else:
+                    results.append(ticket)
+            elif ticket.owner == task_id:
+                owned.append(ticket)
+            elif task_id in ticket.requesters:
+                outgoing.append(ticket)
+            elif ticket.to_group == task.group_id and ticket.owner is None:
+                incoming.append(ticket)
+        rows = []
+        cards = owned + outgoing + results + incoming + archive
+        for ticket in cards[offset : offset + PAGE_SIZE]:
+            owner = ticket.owner == task_id
+            row = {
+                "id": ticket.id,
+                "key": ticket.key,
+                "text": ticket.text,
+                **ticket.metadata(),
+                "requesters": list(ticket.requesters)
+                if owner
+                else ([task_id] if task_id in ticket.requesters else []),
+                "result": None,
+            }
+            if ticket.result:
+                report = self.reports[ticket.result.report_id]
+                receipt = report.receipt
+                row["result"] = {
+                    "report_id": report.id,
+                    "commit": report.commit,
+                    "text": ticket.result.text,
+                    "valid": receipt.valid if receipt else None,
+                    "score": receipt.score if receipt and receipt.valid else None,
+                }
+                if offer:
+                    ticket.offered[task_id] = f"{task_id}:{generation}"
+            rows.append(row)
+        return rows
+
+    def _publish_requests(self, task: Task, discovery: Discovery) -> None:
+        """Process private report fields on the controller, before routing notes.
+
+        A report-only worker must see its successful claim on a later turn
+        before publishing a result. A failed claim never loses the discovery.
+        """
+        report = discovery.report
+        for reply in report.request_results:
+            ticket = self._owned_request(task.id)
+            if not ticket or ticket.id != reply.request_id:
+                self.event("request_rejected", attempt=discovery.id, action="result")
+                continue
+            self._close_request_route(ticket)
+            ticket.result = ReturnedResult(report_id=discovery.id, text=reply.text)
+            self.event(
+                "request_resolved",
+                request=ticket.id,
+                report=discovery.id,
+                recipients=len(ticket.requesters),
+            )
+        # The structured path and the live CLI use the same lease and limits.
+        for action, method, items in (
+            ("post", self.post_request, report.requests),
+            ("release", self.release_request, report.release_requests),
+            ("claim", self.claim_request, report.claim_requests),
+        ):
+            for item in items:
+                try:
+                    method(task.id, task.turns, item)
+                except ValueError as why:
+                    self.event(
+                        "request_rejected",
+                        attempt=discovery.id,
+                        action=action,
+                        reason=str(why),
+                    )
+        report.requests = []
+        report.claim_requests = []
+        report.release_requests = []
+        report.request_results = []
 
     @model_validator(mode="after")
     def restore_peers(self) -> SearchState:
@@ -322,7 +600,12 @@ class SearchState(Record):
                 source is None
                 or target is None
                 or ident != note.id
-                or not self._peer_visible(source, target)
+                or not self._peer_visible(
+                    source,
+                    target,
+                    note.request_id,
+                    historical=note.expired or note.acknowledged_by is not None,
+                )
                 or self._peer_attempt_owner(note.from_attempt) != source.id
             ):
                 raise ValueError("invalid peer delivery")
@@ -334,9 +617,11 @@ class SearchState(Record):
                 raise ValueError("invalid peer acknowledgement")
             if note.reply_to is not None:
                 parent = self.peer_messages.get(note.reply_to)
-                if parent is None or (parent.to_task, parent.from_task) != (
-                    note.from_task,
-                    note.to_task,
+                if (
+                    parent is None
+                    or parent.request_id != note.request_id
+                    or parent.to_task != note.from_task
+                    or parent.from_task != note.to_task
                 ):
                     raise ValueError("invalid peer reply")
             self._index_peer(note)
@@ -383,9 +668,29 @@ class SearchState(Record):
 
     def public_catalog(self) -> dict[str, JsonValue]:
         """Global policy/operator catalog. Only HMZ state retains private mail."""
-        return self.model_dump(mode="json", exclude={"peer_messages", "peer_offers"})
+        catalog = self.model_dump(
+            mode="json", exclude={"peer_messages", "peer_offers", "requests"}
+        )
+        if self.limits.group_requests:
+            catalog["requests"] = {
+                ident: {**ticket.metadata(), "requesters": list(ticket.requesters)}
+                for ident, ticket in self.requests.items()
+            }
+        return catalog
 
-    def _peer_visible(self, source: Task, target: Task) -> bool:
+    def _peer_visible(
+        self,
+        source: Task,
+        target: Task,
+        request_id: str | None = None,
+        *,
+        historical: bool = False,
+    ) -> bool:
+        if request_id is not None:
+            ticket = self.requests.get(request_id)
+            return bool(
+                ticket and ticket.routes(source.id, target.id, historical=historical)
+            )
         return source.id != target.id and (
             self.limits.peer_scope == "global"
             or (
@@ -427,15 +732,21 @@ class SearchState(Record):
         )
         previous = self.peer_messages.get(ident)
         if previous is not None:
-            if (previous.to_task, previous.text, previous.reply_to) != (
+            if (
+                previous.to_task,
+                previous.text,
+                previous.reply_to,
+                previous.request_id,
+            ) != (
                 message.to_task,
                 message.text,
                 message.reply_to,
+                message.request_id,
             ):
                 raise ValueError("peer client ID reused for a different message")
             return ident
         target = self.tasks.get(message.to_task)
-        if target is None or not self._peer_visible(source, target):
+        if target is None or not self._peer_visible(source, target, message.request_id):
             raise ValueError("unknown or disallowed peer")
         if target.status not in ("running", "ready", "paused"):
             raise ValueError("peer task is closed")
@@ -443,6 +754,7 @@ class SearchState(Record):
             parent = self.peer_messages.get(message.reply_to)
             if (
                 parent is None
+                or parent.request_id != message.request_id
                 or parent.from_task != target.id
                 or parent.to_task != source.id
                 or parent.expired
@@ -464,6 +776,7 @@ class SearchState(Record):
                 to_task=target.id,
                 text=message.text,
                 reply_to=message.reply_to,
+                request_id=message.request_id,
             )
         except ValueError as why:
             # Validation errors can include raw input. Keep diagnostics shareable.
@@ -497,6 +810,7 @@ class SearchState(Record):
         return True
 
     def _expire_peers(self, task: Task) -> None:
+        self._release_claim(task.id)
         for ident in self._inboxes.pop(task.id, []):
             self.peer_messages[ident].expired = True
             self.event("peer_expired", task=task.id, message=ident)
@@ -671,6 +985,7 @@ class SearchState(Record):
                 self._expire_peers(task)
                 continue
             if task.pause_requested:
+                self._release_claim(task.id)
                 task.status = "paused"
                 continue
             if (cap is not None and running >= cap) or (
@@ -701,6 +1016,7 @@ class SearchState(Record):
             task.pause_requested = False
             self._expire_peers(task)
         elif task.pause_requested:
+            self._release_claim(task.id)
             task.status = "paused"
         else:
             task.status = "ready"
@@ -723,6 +1039,7 @@ class SearchState(Record):
     ) -> None:
         task = self._check_lease(task_id, generation)
         if retry:
+            self._release_claim(task.id)
             self._continue(task)
         else:
             task.status = "blocked"
@@ -875,6 +1192,7 @@ class SearchState(Record):
         task.pause_requested = True
         if task.status == "ready":
             self.ready.remove(task.id)
+            self._release_claim(task.id)
             task.status = "paused"
         self.event("task_pause_requested", task=task.id, status=task.status)
 
@@ -959,6 +1277,7 @@ class SearchState(Record):
         discovery.references = {}
         # Reports are shareable. Route notes separately and never publish payloads,
         # even if an intended recipient has already finished or is out of scope.
+        self._publish_requests(task, discovery)
         for index, note in enumerate(discovery.report.messages):
             try:
                 self._route_peer(task, f"report:{index}", note)

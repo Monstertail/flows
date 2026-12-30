@@ -75,7 +75,7 @@ def _task_html(task: Task, history: list[Discovery]) -> str:
         for item in history
     ]
     return (
-        f"<details><summary>{escape(task.id)} · {task.kind} · {task.status}"
+        f'<details id="{escape(task.id)}"><summary>{escape(task.id)} · {task.kind} · {task.status}'
         f" · {_count(task.turns, 'turn')}<br>{escape(_excerpt(task.objective))}</summary>"
         f"{sources}{''.join(rows)}</details>"
     )
@@ -87,6 +87,40 @@ def _counts(stats: Counter, best: Discovery | None) -> str:
         f"{stats['blocked']} blocked · {stats['paused']} paused · {_count(stats['reports'], 'report')}"
         + (f" · best {_score(best.receipt)} · {_links([best.id])}" if best else "")
     )
+
+
+def _request_views(search: SearchState) -> tuple[dict, dict, str]:
+    """Index each ticket once. Only the operator sees the full requester list."""
+    if not search.limits.group_requests:
+        return {}, {}, ""
+    groups = {group_id: {"requests": {}} for group_id in search.groups}
+    counts = Counter(open=0, claimed=0, resolved=0)
+    rows = []
+    for ticket in search.requests.values():
+        counts[ticket.status] += 1
+        metadata = ticket.metadata()
+        participants = {search.tasks[tid].group_id for tid in ticket.requesters}
+        participants.add(ticket.to_group)
+        for group_id in participants:
+            groups[group_id]["requests"][ticket.id] = metadata
+
+        rows.append(
+            f'<article id="{escape(ticket.id)}"><strong>{_links([ticket.id])}</strong>'
+            f" · {escape(ticket.status)}<br>{_links(ticket.requesters)} → {escape(ticket.to_group)}"
+            + (f" · owner {_links([ticket.owner])}" if ticket.owner else "")
+            + (
+                f" · result {_links([ticket.result.report_id])}"
+                if ticket.result
+                else ""
+            )
+            + "</article>"
+        )
+    summary = " · ".join(f"{n} {status}" for status, n in counts.items())
+    html = (
+        "<section><h2>Cross-group requests</h2>"
+        f"<details><summary>{summary}</summary>{''.join(rows)}</details></section>"
+    )
+    return groups, {"request_counts": counts}, html
 
 
 def dashboard_views(search: SearchState) -> dict[str, str]:
@@ -107,7 +141,8 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
         history[item.task_id].append(item)
 
     overview = {}
-    sections = []
+    group_requests, request_stats, request_html = _request_views(search)
+    sections = [request_html]
     for name, members in groups.items():
         component = Counter()
         lanes = {}
@@ -164,6 +199,7 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
                     "counts": stats,
                     "tasks": cards,
                     "imports": search.imports[group_id],
+                    **group_requests.get(group_id, {}),
                 }
             )
             imports = _links(search.imports[group_id])
@@ -191,6 +227,7 @@ def dashboard_views(search: SearchState) -> dict[str, str]:
             "best": {"commit": best.commit, "score": best.score} if best else None,
             "pending_decisions": pending,
             "components": overview,
+            **request_stats,
         }
     )
     views["dashboard.html"] = (

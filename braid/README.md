@@ -40,7 +40,7 @@ continuations or new experiments. See [the design comparison](COLLABORATION.md).
 
 ## Architecture
 
-![Braid architecture](assets/architecture.svg)
+![Braid architecture showing one cross-group request, its owner, a directed exchange and a result for both requesters](assets/architecture.svg)
 
 The controller schedules ready tasks asynchronously. `initial_workers` is the **total initial
 task count**, distributed round-robin over `group_count` groups. The default `group_count=1`
@@ -96,11 +96,43 @@ For example, a worker can return this field alongside its status and summary.
 {"messages":[{"to_task":"task-2","text":"Check the stride on the transposed input before retuning."}]}
 ```
 
-The default scope is one group. Set `peer_scope=global` for cross-group unicast or
+The default scope is one group. Set `peer_scope=global` for unrestricted cross-group unicast or
 `off` to disable messaging. A hint grants no catalog access and never promotes a
 candidate. Messages are separate from public reports, dashboards and the returned
 catalog. The [delivery protocol](SHARING.md#directed-task-messages) explains live
 commands, limits, retry behavior and the trust boundary.
+
+### Cross-group requests
+
+Use `-p group_requests=true -p peer_scope=group` with at least two groups. The
+[example run](#mixed-team-with-four-groups-and-two-components) enables this mode.
+One model can do all the work, or each group can use a different model. No coordinator
+call is required for posting, claiming, talking or returning a result.
+
+Suppose two attention workers need the same weight layout. They know that the packing
+group maintains it, but they do not know who is already working on it. The request
+lets one task take responsibility while others keep exploring.
+
+| Step | How it works |
+| --- | --- |
+| Ask a group | Both workers post the same key and text to the packing group. The controller keeps one ticket and registers both task IDs. |
+| Claim | One running task in the target group claims the ticket. If two try together, only the first succeeds. A claim covers this request, not the whole file. |
+| Talk directly | Each requester can message the owner and vice versa by supplying the ticket ID. Other workers keep their existing permissions. |
+| Return the result | The owner publishes a short answer in `request_results`. The controller attaches that turn’s report ID, frozen commit, and any evaluator verdict and score. All requesters can retrieve it, even if their peer inbox is full. |
+
+If you already know a reachable task, send it a normal hint. When only a request
+connects two groups, use its ID for each message. The temporary route closes on
+release or resolution. A result points to evidence. To cite a full report from
+another group, the controller must still import it.
+
+Workers can check `braid-peer requests` during a shell session or use the
+`GROUP REQUESTS` cards in the next turn. A task that finishes, runs out of
+turns or has no remaining group budget will not wake up for an answer. The
+operator can still follow the outcome in `dashboard.html`. Unclaimed work
+remains visible and does not keep the run alive.
+
+See the [command walkthrough and report-only example](SHARING.md#cross-group-requests)
+for key matching, retries, handoff and result delivery.
 
 ## Search primitives
 
@@ -116,9 +148,10 @@ structured `TurnReport` and `Proposal` records.
 | **Synthesize** | Reconsider a shared decision using discoveries from different tasks. | Propose `kind="synthesize"` with sources from at least two distinct tasks. |
 | **Continue / pause / resume** | Allocate more attempts to a task, hold it, or return to it later. | Workers report `continue`, `complete` or `blocked`; policy decisions can `prioritize`, `pause` and `resume` tasks within their budgets. |
 
-A fork is a new task starting from a pinned commit; a request is a follow-up task proposal.
-Neither requires a new conversation-fork or messaging API. Source references express
-provenance rather than blocking dependencies or a demand to merge all source patches.
+A fork starts a new task from a pinned commit. A group request asks an existing
+task for help. If the work needs a separate experiment, propose one through the
+usual admission policy. Source references track provenance and leave the original
+tasks free to continue.
 
 ### Who decides?
 
@@ -286,8 +319,8 @@ See [Collaboration design and TODO](COLLABORATION.md) for the shared-information
 
 | Capability | Braid realization |
 | --- | --- |
-| Communication | Group-visible reports, stable source IDs, retrieval and explicit cross-group imports. |
-| Coordination | Joint scheduling of continuations and proposals, group/global limits, priority, pause and resume. |
+| Communication | Scoped reports, request-linked P2P and explicit cross-group imports. |
+| Coordination | Exclusive claims, joint scheduling of continuations and proposals, group/global limits, priority, pause and resume. |
 | Collaboration | Reuse discoveries in an existing task or create an evidence-linked joint experiment. |
 
 These are complementary mechanisms, not mandatory sequential phases. The
@@ -395,7 +428,7 @@ hmz exec -f "$BRAID_FLOW:braid" \
   -p max_workers=8 -p max_workers_per_group=2 \
   -p 'components={"group-1":"packing","group-2":"packing","group-3":"compute","group-4":"compute"}' \
   -p 'group_workers={"group-4":"alternate"}' \
-  -p peer_scope=group -p async_coordinator=true \
+  -p peer_scope=group -p group_requests=true -p async_coordinator=true \
   -p policy_flow=:model_policy -p 'policy_params={"mode":"hybrid"}' \
   -p coordinator_trigger=selective -p budget.duration=1h \
   "$(cat TASK.md)"
@@ -457,6 +490,7 @@ research artifacts and reports but does not declare a validated best candidate.
 | `components` | `{}` | Group ID → component name for dashboard aggregation. |
 | `group_workers` | `{}` | Group ID → first writer, `worker` (default) or `alternate`. |
 | `peer_scope` | `group` | Directed task messages within `group`, across groups (`global`), or `off`. |
+| `group_requests` | `false` | Address another group, claim work, exchange scoped messages and return results. Requires two or more groups and peer messaging. |
 | `peer_inbox_limit` | `8` | Maximum pending messages per receiving task, 1–32. |
 | `max_peer_messages_per_turn` | `8` | Total accepted live and report sends per attempt, 1–16. |
 | `max_workers_per_group` | `None` | Optional per-group concurrent task-pipeline cap. |
@@ -528,7 +562,8 @@ failed-turn redelivery, scope conflicts/unknown conditions, bounded Unicode payl
 read-only retrieval, policy excerpts and context-preparation failures that preserve unrelated work.
 They also cover mixed group assignments, reviewed synthesis, dashboard scoping, live
 replies, LiteLLM message fallback, stale controls and budget exhaustion in both scheduling
-modes. They exercise real helper commands and candidate evaluation without using model
+modes. Request tests exercise competing claims, interrupted handoffs, scoped messages,
+result delivery to multiple requesters and controller-supplied receipts. They exercise real helper commands and candidate evaluation without using model
 or GPU services.
 
 High-throughput kernel optimization is one case study. An appropriate experiment tests whether
